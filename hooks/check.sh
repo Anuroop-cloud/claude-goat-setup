@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# GOAT Stop hook: blocks Claude from stopping while the repo's tests fail.
+# JSON is parsed with node (jq is not installed on this machine).
+input=$(cat)
+if ! command -v node >/dev/null 2>&1; then
+  echo "test gate is OFF (node not found, cannot parse hook JSON)" >&2
+  exit 1
+fi
+active=$(printf '%s' "$input" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);process.stdout.write(j.stop_hook_active?"true":"false")}catch(e){process.stdout.write("bad")}})')
+if [ "$active" = "bad" ]; then echo "test gate is OFF (could not parse hook input)" >&2; exit 1; fi
+[ "$active" = "true" ] && exit 0
+cwd=$(printf '%s' "$input" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);process.stdout.write(j.cwd||"")})')
+[ -n "$cwd" ] && cd "$cwd" 2>/dev/null
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$root" || exit 0
+[ -f .claude/test-command ] || exit 0
+git diff --quiet HEAD 2>/dev/null && exit 0
+cmd=$(tr -d '\r' < .claude/test-command)
+out=$(bash -c "$cmd" 2>&1); rc=$?
+[ $rc -eq 0 ] && exit 0
+printf '%s' "$out" | tail -n 40 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.stringify({decision:"block",reason:"Tests are failing. Fix them before you stop.\n"+s}))})'
+exit 0

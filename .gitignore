@@ -1,0 +1,4 @@
+routing-log.jsonl
+backup-goat-*/
+agent-memory/
+.env*

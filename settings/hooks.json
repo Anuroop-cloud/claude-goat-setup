@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash \"{{GOAT_HOOKS_DIR}}/check.sh\"", "timeout": 300 }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"{{GOAT_HOOKS_DIR}}/log-subagent.js\"" }
+        ]
+      }
+    ]
+  }
+}
