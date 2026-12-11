@@ -26,7 +26,7 @@ flowchart TD
     R -- no --> K{Why did it fail?}
     K -->|"diligence:<br/>skipped work or no tests"| E[Same agent,<br/>effort one level up]
     K -->|"environment:<br/>a check could not run"| Env([No retry:<br/>report what could not run])
-    K -->|"capability:<br/>full context, still wrong"| N[Next model at default:<br/>quick to build,<br/>build or deep to escalate: Opus xhigh]
+    K -->|"capability:<br/>full context, still wrong"| N[Next model at default:<br/>quick to build,<br/>build or deep to xdeep: Opus xhigh]
     E --> V
     N --> V
     N -.-> L[triage saves one line:<br/>task pattern to route that worked]
@@ -47,7 +47,7 @@ mindmap
         quick: Sonnet medium
         build: Opus medium
         deep: Opus high
-        escalate: Opus xhigh
+        xdeep: Opus xhigh
         verifier: Sonnet medium
       CLAUDE.md routing rules
         skip triage for small tasks
@@ -101,7 +101,7 @@ mindmap
 | quick | sonnet | medium | Small, well-specified 1-2 file changes don't need Opus. |
 | build | opus | medium | Normal features and bug fixes. Opus at its default effort is the everyday workhorse. |
 | deep | opus | high | Architecture, migrations, auth, payments, data isolation, or anything unclear: read widely, think longer. |
-| escalate | opus | xhigh | Only after a verified FAIL where the previous agent had full context. Same model family as build/deep, but maximum effort and the failure evidence; for deep work it is effectively a second Opus attempt at xhigh, not a stronger model. Fable is stronger but needs usage credits on some accounts; to use it, set model: fable in agents/escalate.md. |
+| xdeep | opus | xhigh | Escalation-only: runs after a verified FAIL with failure type capability on build or deep work, where the previous agent had full context. Same model as deep at the highest effort, with the failure evidence (the first REPORT and the FAIL log). Triage never routes to it. Fable 5.2 would be stronger; switching xdeep to `model: fable` is a one-line change once the account has usage credits. |
 | verifier | sonnet | medium | Runs the checks and reads the diff. Read and Bash only, never edits. |
 
 Triage has one rule that beats size: a change that touches auth, payments, migrations or tenant/user data isolation is always `deep` and high risk, even if it is one line. This was added after a test in which triage sent a one-line auth change to `quick` (see Results).
@@ -111,11 +111,11 @@ Triage has one rule that beats size: a change that touches auth, payments, migra
 | What went wrong | Retry |
 |---|---|
 | Diligence (skipped a file, didn't run tests, stopped early) | Same agent, effort one level above its default (quick high, build high, deep xhigh) |
-| Capability (full context, still wrong) | Next model at its default effort (quick to build; build or deep to escalate) |
+| Capability (full context, still wrong) | Next model at its default effort (quick to build; build or deep to xdeep) |
 | Environment (a check could not run: missing tool, denied command) | No retry; you get a report of what couldn't run |
 | The retry also fails | Stop and report to you with both FAIL logs |
 
-The failure type comes from the verifier's reply, in its `Failure type` line.
+The failure type comes from the verifier's reply, in its `Failure type` line. Every retry gets the task, the triage JSON, the first worker's REPORT and the verifier's FAIL log, so it is never a blind repeat. xdeep is escalation-only: triage still routes only to quick, build or deep.
 
 ## Install
 
@@ -132,7 +132,7 @@ git clone <this repo> && cd claude-goat-routing
 
 The installer writes to `$CLAUDE_CONFIG_DIR` if it is set, otherwise `~/.claude`:
 
-- copies the six agents to `agents/`. If an agent with the same name already exists and differs, it refuses and changes nothing, unless you pass `--force` / `-Force`.
+- copies the six agents (triage, quick, build, deep, xdeep, verifier) to `agents/`. An agent that an earlier install put there but the repo no longer ships (for example `escalate`, now `xdeep`) is backed up and removed. If an agent with the same name already exists and differs, it refuses and changes nothing, unless you pass `--force` / `-Force`.
 - copies the two hook scripts to `hooks/goat/`.
 - appends the routing section to `CLAUDE.md` between `<!-- goat:start -->` and `<!-- goat:end -->`, only if the markers are not already there.
 - merges the two hook entries into `settings.json` using node. Every other key, including your `model`, stays as it was.
@@ -150,7 +150,7 @@ echo "npm test" > .claude/test-command
 
 ## Verify
 
-1. Start Claude Code in any repo and run `/agents`. You should see triage, quick, build, deep, escalate and verifier.
+1. Start Claude Code in any repo and run `/agents`. You should see triage, quick, build, deep, xdeep and verifier.
 2. Give it a real task, not a question. While it runs, `/tasks` shows the subagents.
 3. Read the routing log:
 
@@ -173,7 +173,7 @@ echo "npm test" > .claude/test-command
 ./uninstall.sh          # or .\uninstall.ps1
 ```
 
-This removes exactly what was installed: the marker block, the six agents (it keeps any you edited after install unless you pass `--force`), the two hook scripts and the two hook entries in `settings.json`. Everything else stays. A file the installer created is deleted only if it ends up empty. Backups stay in `backup-goat-*/`.
+This removes exactly what was installed: the marker block, the six agents (it keeps any you edited after install unless you pass `--force`; an agent the repo no longer ships, such as an old `escalate`, is removed with a backup), the two hook scripts and the two hook entries in `settings.json`. Everything else stays. A file the installer created is deleted only if it ends up empty. Backups stay in `backup-goat-*/`.
 
 ## Results (small, single runs)
 
@@ -199,7 +199,7 @@ In the first auth run, triage judged the change by size, not by domain. That run
 | User-id validation in `auth.js` | triage deep/high → deep (Opus high) → verifier PASS, 6/6 tests | Sonnet + Opus | $0.48 |
 | Diligence retry (simulated FAIL, twice) | quick at medium, retried as quick at high, then stopped and reported both FAIL logs | Sonnet | $0.29 |
 | Capability step up (simulated FAIL) | quick → build (Opus), real verifier PASS, triage saved a memory line | Sonnet + Opus | $0.44 |
-| Capability escalation from build (simulated FAIL) | escalate agent could not start: Fable 5.2 requires usage credits on this account (HTTP 429); main session treated it as environment and stopped. Escalate was then switched to Opus xhigh. | Sonnet + Opus | $0.32 |
+| Capability escalation from build (simulated FAIL) | escalate agent (now xdeep) could not start: Fable 5.2 requires usage credits on this account (HTTP 429); main session treated it as environment and stopped. Escalate was then switched to Opus xhigh and later renamed xdeep. | Sonnet + Opus | $0.32 |
 | Test runner missing (jest not installed) | worker reported NOT RUN, verifier FAIL with failure type environment, no retry | Sonnet | $0.39 |
 
 Cases marked "simulated" had the verifier's first verdict overridden by the test prompt, because workers run the tests themselves and rarely fail naturally. Everything else in those runs was real.
@@ -226,7 +226,7 @@ xychart-beta
 | Fable 5.2 | low | 94.6% | $0.39 per solved task | 463 problems |
 | Fable 5.2 | high | 96.3% | $1.39 per solved task | 463 problems |
 
-Opus 5.5 at xhigh solved 96.7% at $0.74 per task (single run, 478 problems), which is why escalate uses it.
+Opus 5.5 at xhigh solved 96.7% at $0.74 per task (single run, 478 problems), which is why xdeep uses it.
 
 The page gives no exact figures for Sonnet 5.5 at medium; it says medium scores about 7 points below high for about 59% of the cost per task. This repo's quick, verifier and triage agents use Sonnet at medium or low anyway, because those jobs are small or checkable.
 
@@ -237,7 +237,7 @@ Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claud
 ## Known limitations
 
 - **Routing is instructions, not enforcement.** The main session follows `CLAUDE.md`. It can skip triage, and nothing technically stops it. The routing log is how you see whether it did.
-- **Escalate is Opus at xhigh, not a bigger model.** For deep tasks the last step is a second Opus attempt with more effort and the failure evidence. Fable 5.2 would be stronger but needs usage credits on accounts without Fable access (it failed with HTTP 429 in testing); switch back by setting `model: fable` in agents/escalate.md.
+- **xdeep is Opus at xhigh, not a bigger model.** A deep task's last step is a second Opus attempt at xhigh with the failure evidence, not a stronger model. Fable 5.2 would be stronger but needs usage credits on accounts without Fable access (it failed with HTTP 429 in testing); switching is a one-line change: `model: fable` in agents/xdeep.md.
 - **Retry paths were tested with simulated verdicts.** Workers run the tests themselves, so a natural FAIL is rare; the diligence, capability and second-failure paths were exercised by overriding the first verifier verdict in the test prompt.
 - **The Stop hook is a nudge.** It blocks once per stop attempt. If Claude stops again while tests still fail, it lets it stop, so it can never trap a session. It only runs when the repo has `.claude/test-command` and uncommitted changes. It cannot tell a broken test setup from failing tests unless the runner is missing outright (exit code 127), so a misconfigured runner (for example `npx --no-install jest` without jest) still blocks once.
 - **Every subagent has overhead.** Each one starts with a fresh context and re-reads files. For tiny tasks, triage plus verifier can cost more than just doing the task. That is why rule 1 keeps questions and 1-2 line edits in the main session.
@@ -257,12 +257,14 @@ This setup is based on the **"Model Routing Playbook" by @donimas**. I made thes
 ## Repo layout
 
 ```
-agents/            six subagent definitions (installed to ~/.claude/agents/)
+agents/            six subagent definitions: triage, quick, build, deep, xdeep, verifier
+                   (installed to ~/.claude/agents/)
 hooks/check.sh     Stop hook: test gate
 hooks/log-subagent.js  SubagentStop hook: routing log
 rules/routing.md   the CLAUDE.md routing section
 settings/hooks.json  hook entries; the installer fills in the paths
 scripts/goat.js    shared install/uninstall logic (node)
+test/              installer tests (node --test, temp config dirs only)
 install.sh / install.ps1 / uninstall.sh / uninstall.ps1
 ```
 

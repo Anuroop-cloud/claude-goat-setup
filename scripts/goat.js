@@ -15,7 +15,15 @@ const path = require('path');
 
 const REPO = path.resolve(__dirname, '..');
 const TARGET = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-const AGENTS = ['triage', 'quick', 'build', 'deep', 'escalate', 'verifier'];
+const AGENTS_SRC = path.join(REPO, 'agents');
+// Agents are whatever .md files the repo ships in agents/ (name = file name).
+const AGENTS = fs.readdirSync(AGENTS_SRC, { withFileTypes: true })
+  .filter(d => d.isFile() && d.name.endsWith('.md'))
+  .map(d => d.name.slice(0, -3))
+  .sort();
+// Names read back from .goat-install.json are only trusted if they are plain
+// file names, so a damaged manifest can never point a delete outside agents/.
+const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
 const HOOK_FILES = ['check.sh', 'log-subagent.js'];
 const HOOKS_DIR = path.join(TARGET, 'hooks', 'goat');
 const MANIFEST = path.join(TARGET, '.goat-install.json');
@@ -78,11 +86,13 @@ function install() {
     created: {}, claudeMdSeparator: '', agents: [],
   };
   const firstRun = !fs.existsSync(MANIFEST);
+  if (!Array.isArray(manifest.agents)) manifest.agents = [];
+  const prevAgents = manifest.agents.slice();
 
   // 1. Agents: check for conflicts before changing anything.
   const agentPlan = [];
   for (const a of AGENTS) {
-    const src = lf(fs.readFileSync(path.join(REPO, 'agents', `${a}.md`), 'utf8'));
+    const src = lf(fs.readFileSync(path.join(AGENTS_SRC, `${a}.md`), 'utf8'));
     const dest = path.join(TARGET, 'agents', `${a}.md`);
     const cur = read(dest);
     if (cur !== null && lf(cur) === src) continue;
@@ -94,11 +104,25 @@ function install() {
     agentPlan.push([a, dest, src]);
   }
   if (firstRun) manifest.created.agentsDir = !fs.existsSync(path.join(TARGET, 'agents'));
+  // Agents this setup installed earlier but the repo no longer ships (for
+  // example "escalate", now "xdeep"): back up and remove. This runs after the
+  // conflict check, so a conflict still aborts with nothing changed.
+  for (const a of prevAgents) {
+    if (AGENTS.includes(a)) continue;
+    if (!SAFE_NAME.test(a)) { console.warn(`Ignoring odd agent name in .goat-install.json: ${JSON.stringify(a)}`); continue; }
+    const dest = path.join(TARGET, 'agents', `${a}.md`);
+    if (fs.existsSync(dest)) {
+      backup(dest); fs.unlinkSync(dest);
+      changes.push(`removed old agent ${a}`);
+    } else {
+      changes.push(`removed old agent ${a} (file was already gone)`);
+    }
+  }
   for (const [a, dest, src] of agentPlan) {
     write(dest, src);
     changes.push(`agent ${a}`);
   }
-  for (const a of AGENTS) if (!manifest.agents.includes(a)) manifest.agents.push(a);
+  manifest.agents = AGENTS.slice();
 
   // 2. Hook scripts.
   if (firstRun) manifest.created.hooksDir = !fs.existsSync(path.join(TARGET, 'hooks'));
@@ -156,11 +180,19 @@ function uninstall() {
   const manifest = JSON.parse(read(MANIFEST) || 'null');
   if (!manifest) { console.log(`GOAT is not installed in ${TARGET} (no .goat-install.json). Nothing to do.`); return; }
 
-  for (const a of manifest.agents) {
+  for (const a of manifest.agents || []) {
+    if (!SAFE_NAME.test(a)) { console.warn(`Ignoring odd agent name in .goat-install.json: ${JSON.stringify(a)}`); continue; }
     const dest = path.join(TARGET, 'agents', `${a}.md`);
     const cur = read(dest);
     if (cur === null) continue;
-    const src = lf(fs.readFileSync(path.join(REPO, 'agents', `${a}.md`), 'utf8'));
+    const srcPath = path.join(AGENTS_SRC, `${a}.md`);
+    if (!fs.existsSync(srcPath)) {
+      // The repo no longer ships this agent (renamed or dropped), so there is
+      // nothing to compare against: remove it, backed up first.
+      backup(dest); fs.unlinkSync(dest); changes.push(`removed old agent ${a}`);
+      continue;
+    }
+    const src = lf(fs.readFileSync(srcPath, 'utf8'));
     if (lf(cur) !== src && !force) { console.warn(`Keeping agents/${a}.md: it was edited after install (use --force to remove).`); continue; }
     backup(dest); fs.unlinkSync(dest); changes.push(`agent ${a}`);
   }
