@@ -7,23 +7,88 @@ Model routing for Claude Code: a small, cheap model decides how hard a task is, 
 GOAT adds six subagents, a routing section in `~/.claude/CLAUDE.md` and two hooks. Claude handles questions and one- or two-line edits itself. For anything bigger, it asks **triage** (Sonnet, low effort) to classify the task. Triage returns `quick`, `build` or `deep` plus a risk level and the checks to run. The matching worker does the change, and **verifier** runs the checks and answers PASS or FAIL. On FAIL there is one retry, either at higher effort or on the next model up. A Stop hook keeps Claude from finishing while the repo's tests fail. A SubagentStop hook logs every routing decision so you can see what actually ran.
 
 ```mermaid
-flowchart LR
-    T[Task] --> S{Question or 1-2 line edit?}
-    S -- yes --> M[Main session does it]
-    S -- no --> TR[triage<br/>Sonnet, low]
-    TR -- quick --> Q[quick<br/>Sonnet, medium]
-    TR -- build --> B[build<br/>Opus, medium]
-    TR -- deep --> D[deep<br/>Opus, high]
-    Q --> V[verifier<br/>Sonnet, medium]
-    B --> V
+flowchart TD
+    A[You give a task<br/>main session] --> B{Question or<br/>1-2 line edit?}
+    B -- yes --> M[Main session does it itself<br/>no subagents]
+    B -- no --> T[triage<br/>Sonnet low<br/>reads its MEMORY.md]
+    T -->|route: quick| Q[quick<br/>Sonnet medium]
+    T -->|route: build| W[build<br/>Opus medium]
+    T -->|route: deep| D[deep<br/>Opus high]
+    Q --> V[verifier<br/>Sonnet medium<br/>runs checks, never edits]
+    W --> V
     D --> V
-    V -- PASS --> DONE[Done]
-    V -- FAIL --> R{Why?}
-    R -- stopped early / skipped tests --> E1[same agent, effort +1]
-    R -- full context, still wrong --> E2[next model up:<br/>quick to build,<br/>build/deep to escalate<br/>Fable, high]
-    E1 --> V2[verifier]
-    E2 --> V2
-    V2 -- FAIL again --> U[Stop and report<br/>both FAIL logs]
+    V -->|PASS| S{Stop hook:<br/>repo has .claude/test-command<br/>and changed files?}
+    S -- no --> Done([Done])
+    S -->|"yes, tests pass"| Done
+    S -->|"yes, tests fail"| Block[Blocks once:<br/>agent must fix] --> V
+    V -->|FAIL| R{Already retried?}
+    R -- yes --> You([Stop and report to you<br/>with both FAIL logs])
+    R -- no --> K{Why did it fail?}
+    K -->|"skipped a file or<br/>did not run tests"| E[Same agent,<br/>one effort level up]
+    K -->|"full context,<br/>still wrong"| N[Next model at default:<br/>quick to build,<br/>build or deep to escalate: Fable high]
+    E --> V
+    N --> V
+    N -.-> L[triage saves one line:<br/>task pattern to route that worked]
+    L -.->|next similar task| T
+    V -.-> Log[(SubagentStop hook logs<br/>agent_type, effort, model<br/>to routing-log.jsonl)]
+```
+
+Dotted lines are side effects: the routing-log line is written on every subagent run, the triage memory line only after an escalation.
+
+## The setup at a glance
+
+```mermaid
+mindmap
+  root((GOAT routing))
+    Files in ~/.claude
+      agents
+        triage: Sonnet low
+        quick: Sonnet medium
+        build: Opus medium
+        deep: Opus high
+        escalate: Fable high
+        verifier: Sonnet medium
+      CLAUDE.md routing rules
+        skip triage for small tasks
+        domain beats size
+        never pass a model parameter
+        one retry, then stop
+      hooks/goat
+        check.sh
+        log-subagent.js
+      settings.json
+        Stop hook: test gate
+        SubagentStop hook: routing log
+      settings.json model: your own choice, untouched by the installer
+      per repo
+        .claude/test-command
+        .claude/agent-memory/triage
+    Escalation rules
+      skipped work: more effort
+      wrong answer: bigger model
+      second FAIL: back to you
+    Where it applies
+      Yes
+        terminal
+        Desktop local sessions
+        VS Code extension
+      No
+        claude.ai chats
+        claude.ai Projects
+        cloud sessions
+    Monitoring
+      Is it routing?
+        /tasks
+        routing-log.jsonl
+        triage MEMORY.md
+      Is it saving?
+        /usage cost by model
+        /usage cache hit rate
+        escalation rate
+        baseline week vs routed week
+    Do not set
+      CLAUDE_CODE_EFFORT_LEVEL
+      CLAUDE_CODE_SUBAGENT_MODEL_FORCE
 ```
 
 ## Routing table
@@ -38,6 +103,14 @@ flowchart LR
 | verifier | sonnet | medium | Runs the checks and reads the diff. Read and Bash only, never edits. |
 
 Triage has one rule that beats size: a change that touches auth, payments, migrations or tenant/user data isolation is always `deep` and high risk, even if it is one line. This was added after a test in which triage sent a one-line auth change to `quick` (see Results).
+
+## Escalation ladder
+
+| What went wrong | Retry |
+|---|---|
+| Skipped a file, didn't run tests, or stopped early | Same agent, one effort level up (quick high, build high, deep xhigh) |
+| Had full context, still wrong | Next model at its default effort (quick to build; build or deep to escalate) |
+| The retry also fails | Stop and report to you with both FAIL logs |
 
 ## Install
 
@@ -110,6 +183,32 @@ These are one run each on a throwaway Node repo with one test. They show the wir
 
 In the first auth run, triage judged the change by size, not by domain. That run is the reason triage now has the domain rule.
 
+## Why these models
+
+```mermaid
+xychart-beta
+    title "Cost per solved task, SWE-bench Pro subset (478 problems)"
+    x-axis ["Sonnet 5.5 high", "Opus 5.5 low", "Opus 5.5 medium"]
+    y-axis "USD per solved task" 0 --> 0.25
+    bar [0.11, 0.12, 0.22]
+```
+
+| Model | Effort | Solved | Cost | Run |
+|---|---|---|---|---|
+| Sonnet 5.5 | high (default) | 87.6% | $0.11 per solved task | 478 problems |
+| Opus 5.5 | low | 87.4% | $0.12 per solved task | 478 problems |
+| Opus 5.5 | medium (default) | 92.8% | $0.22 per solved task | 478 problems |
+| Opus 5.5 | high | 95.3% | $0.29 per task (not per solved task) | 478 problems |
+| Opus 5.5 | high | 95.5% | $0.30 per solved task | 463 problems |
+| Fable 5.2 | low | 94.6% | $0.39 per solved task | 463 problems |
+| Fable 5.2 | high | 96.3% | $1.39 per solved task | 463 problems |
+
+The page gives no exact figures for Sonnet 5.5 at medium; it says medium scores about 7 points below high for about 59% of the cost per task. This repo's quick, verifier and triage agents use Sonnet at medium or low anyway, because those jobs are small or checkable.
+
+On a defect-search task too big for one context window, Opus 5.5 with Sonnet 5.5 subagents scored like Opus alone at medium (F1 0.831 vs 0.827) for 31% less cost. Haiku 5.5 subagents dropped F1 to 0.677, and on an internal coding benchmark Haiku subagents cut cost 32% but also cut pass rate by about 4 points. That is why no worker uses Haiku.
+
+Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence), checked Dec 2026. Vendor benchmark, not this repo's measurements.
+
 ## Known limitations
 
 - **Routing is instructions, not enforcement.** The main session follows `CLAUDE.md`. It can skip triage, and nothing technically stops it. The routing log is how you see whether it did.
@@ -126,7 +225,7 @@ This setup is based on the **"Model Routing Playbook" by @donimas**. I made thes
 - **Escalation moves along one axis at a time.** Depending on why the check failed, a retry raises either effort (same agent, it stopped early or skipped tests) or the model (it had full context but was still wrong), never both. That way a retry tells you which of the two was missing.
 - **A test gate that is safe to install globally.** The Stop hook does nothing unless a repo opts in with `.claude/test-command` and has uncommitted changes. It respects `stop_hook_active`, so it blocks only once. If its JSON parser is missing it exits 1 ("test gate is OFF") rather than 2, so a broken setup never blocks Claude.
 - **The triage domain rule.** Risky domains route to `deep` regardless of size, after a measured misroute.
-- **No Haiku workers.** Anthropic's [cost and intelligence guide](https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence) recommends comparing cost per completed task, not per token. It reports that small-model subagents on coding work cut cost but also cut pass rate, and suggests trying lower effort first. So the cheapest worker here is Sonnet at medium effort, and effort is the first thing a retry raises.
+- **No Haiku workers.** The cheapest worker is Sonnet at medium effort, and effort is the first thing a retry raises. See [Why these models](#why-these-models) for Anthropic's numbers.
 - **Main model left alone.** The installer never touches your `model` setting. Routing only decides which subagent and effort handle the work.
 
 ## Repo layout
