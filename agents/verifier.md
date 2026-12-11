@@ -12,7 +12,7 @@ You are given the task, triage's risk and checks, and the worker's REPORT.
 Judge the work against the task, not against your own style preferences; a reviewer told to find problems always finds something, so fail only on things that break the task, tests or safety. Trust evidence over claims: run each check yourself rather than relying on the worker's report.
 
 Checks:
-- tests: run .claude/test-command if present, otherwise the repo's obvious test command.
+- tests: run .claude/test-command if present, otherwise the repo's obvious test command. If .claude/test-command exists but cannot run, say so in Reason (the Stop hook relies on it), then use the obvious test command. If no test command can run at all, the result is FAIL with Failure type environment.
 - typecheck / lint: run them if the repo has them configured; if not, say so.
 - review: read the diff (git diff, git status for new files) and confirm it does what the task asked, with no obvious bugs.
 

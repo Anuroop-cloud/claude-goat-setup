@@ -18,5 +18,10 @@ git diff --quiet HEAD 2>/dev/null && exit 0
 cmd=$(tr -d '\r' < .claude/test-command)
 out=$(bash -c "$cmd" 2>&1); rc=$?
 [ $rc -eq 0 ] && exit 0
+if [ $rc -eq 127 ]; then
+  # The test runner itself is missing: that is a setup problem, not failing tests, so do not block.
+  echo "test gate: test command not found ($cmd); fix .claude/test-command. Not blocking." >&2
+  exit 0
+fi
 printf '%s' "$out" | tail -n 40 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.stringify({decision:"block",reason:"Tests are failing. Fix them before you stop.\n"+s}))})'
 exit 0

@@ -4,7 +4,7 @@ Model routing for Claude Code: a small, cheap model decides how hard a task is, 
 
 ## What it does
 
-GOAT adds six subagents, a routing section in `~/.claude/CLAUDE.md` and two hooks. Claude handles questions and one- or two-line edits itself. For anything bigger, it asks **triage** (Sonnet, low effort) to classify the task. Triage returns `quick`, `build` or `deep` plus a risk level and the checks to run. The matching worker does the change, and **verifier** runs the checks and answers PASS or FAIL. On FAIL there is one retry, either at higher effort or on the next model up. A Stop hook keeps Claude from finishing while the repo's tests fail. A SubagentStop hook logs every routing decision so you can see what actually ran.
+GOAT adds six subagents, a routing section in `~/.claude/CLAUDE.md` and two hooks. Claude handles questions and one- or two-line edits itself. For anything bigger, it asks **triage** (Sonnet, low effort) to classify the task. Triage returns `quick`, `build` or `deep` plus a risk level and the checks to run. The matching worker does the change and ends with a REPORT block (files changed, files read, tests PASS, FAIL or NOT RUN, assumptions, anything left undone), and **verifier** runs the checks and answers PASS or FAIL with a failure type: diligence, capability, environment or none. On FAIL there is one retry, either at higher effort or on the next model up, chosen by that failure type; an environment failure is not retried. A Stop hook keeps Claude from finishing while the repo's tests fail. A SubagentStop hook logs every routing decision so you can see what actually ran.
 
 ```mermaid
 flowchart TD
@@ -24,8 +24,9 @@ flowchart TD
     V -->|FAIL| R{Already retried?}
     R -- yes --> You([Stop and report to you<br/>with both FAIL logs])
     R -- no --> K{Why did it fail?}
-    K -->|"skipped a file or<br/>did not run tests"| E[Same agent,<br/>one effort level up]
-    K -->|"full context,<br/>still wrong"| N[Next model at default:<br/>quick to build,<br/>build or deep to escalate: Fable high]
+    K -->|"diligence:<br/>skipped work or no tests"| E[Same agent,<br/>effort one level up]
+    K -->|"environment:<br/>a check could not run"| Env([No retry:<br/>report what could not run])
+    K -->|"capability:<br/>full context, still wrong"| N[Next model at default:<br/>quick to build,<br/>build or deep to escalate: Fable high]
     E --> V
     N --> V
     N -.-> L[triage saves one line:<br/>task pattern to route that worked]
@@ -64,8 +65,9 @@ mindmap
         .claude/test-command
         .claude/agent-memory/triage
     Escalation rules
-      skipped work: more effort
-      wrong answer: bigger model
+      diligence: more effort
+      capability: bigger model
+      environment: no retry, tell you
       second FAIL: back to you
     Where it applies
       Yes
@@ -108,9 +110,12 @@ Triage has one rule that beats size: a change that touches auth, payments, migra
 
 | What went wrong | Retry |
 |---|---|
-| Skipped a file, didn't run tests, or stopped early | Same agent, one effort level up (quick high, build high, deep xhigh) |
-| Had full context, still wrong | Next model at its default effort (quick to build; build or deep to escalate) |
+| Diligence (skipped a file, didn't run tests, stopped early) | Same agent, effort one level above its default (quick high, build high, deep xhigh) |
+| Capability (full context, still wrong) | Next model at its default effort (quick to build; build or deep to escalate) |
+| Environment (a check could not run: missing tool, denied command) | No retry; you get a report of what couldn't run |
 | The retry also fails | Stop and report to you with both FAIL logs |
+
+The failure type comes from the verifier's reply, in its `Failure type` line.
 
 ## Install
 
@@ -160,6 +165,7 @@ echo "npm test" > .claude/test-command
    ```
 
 4. Non-interactive check: `claude -p "<task>" --output-format json` and look at `modelUsage` to see which models were billed.
+5. After a FAIL, the verifier's `Failure type` line tells you which retry happened.
 
 ## Uninstall
 
@@ -182,6 +188,23 @@ These are one run each on a throwaway Node repo with one test. They show the wir
 | Dirty repo with failing tests but no `.claude/test-command` | Stop hook did nothing | n/a | n/a |
 
 In the first auth run, triage judged the change by size, not by domain. That run is the reason triage now has the domain rule.
+
+### End-to-end check, 11 Dec 2026
+
+| Case | What happened | Models billed | Cost |
+|---|---|---|---|
+| Plain question | Answered directly, no subagents (rule 1) | Sonnet | $0.06 |
+| One-line JSDoc edit | Done directly, no subagents (rule 1 covers 1-2 line edits) | Sonnet | $0.08 |
+| Feature across `math.js` and `format.js` | triage build/low → build (Opus medium) → verifier PASS, 5/5 tests | Sonnet + Opus | $0.47 |
+| User-id validation in `auth.js` | triage deep/high → deep (Opus high) → verifier PASS, 6/6 tests | Sonnet + Opus | $0.48 |
+| Diligence retry (simulated FAIL, twice) | quick at medium, retried as quick at high, then stopped and reported both FAIL logs | Sonnet | $0.29 |
+| Capability step up (simulated FAIL) | quick → build (Opus), real verifier PASS, triage saved a memory line | Sonnet + Opus | $0.44 |
+| Capability escalation from build (simulated FAIL) | escalate agent could not start: Fable 5.2 requires usage credits on this account (HTTP 429); main session treated it as environment and stopped | Sonnet + Opus | $0.32 |
+| Test runner missing (jest not installed) | worker reported NOT RUN, verifier FAIL with failure type environment, no retry | Sonnet | $0.39 |
+
+Cases marked "simulated" had the verifier's first verdict overridden by the test prompt, because workers run the tests themselves and rarely fail naturally. Everything else in those runs was real.
+
+Two bugs these runs found were fixed: a diligence retry passed the default effort instead of one level up (rule 3 now names the target effort), and the Stop hook treated a missing test runner as failing tests (it now skips exit code 127).
 
 ## Why these models
 
@@ -212,8 +235,9 @@ Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claud
 ## Known limitations
 
 - **Routing is instructions, not enforcement.** The main session follows `CLAUDE.md`. It can skip triage, and nothing technically stops it. The routing log is how you see whether it did.
-- **The retry and escalate path is untested.** No test produced a FAIL that needed a retry, so the escalate agent and triage's memory write have not been exercised.
-- **The Stop hook is a nudge.** It blocks once per stop attempt. If Claude stops again while tests still fail, it lets it stop, so it can never trap a session. It only runs when the repo has `.claude/test-command` and uncommitted changes.
+- **Escalate needs Fable access.** On an account without Fable usage credits the escalate agent fails with HTTP 429. The main session reports it instead of retrying, but escalation does not happen. Switch escalate to `model: opus` with `effort: xhigh` if you can't use Fable.
+- **Retry paths were tested with simulated verdicts.** Workers run the tests themselves, so a natural FAIL is rare; the diligence, capability and second-failure paths were exercised by overriding the first verifier verdict in the test prompt.
+- **The Stop hook is a nudge.** It blocks once per stop attempt. If Claude stops again while tests still fail, it lets it stop, so it can never trap a session. It only runs when the repo has `.claude/test-command` and uncommitted changes. It cannot tell a broken test setup from failing tests unless the runner is missing outright (exit code 127), so a misconfigured runner (for example `npx --no-install jest` without jest) still blocks once.
 - **Every subagent has overhead.** Each one starts with a fresh context and re-reads files. For tiny tasks, triage plus verifier can cost more than just doing the task. That is why rule 1 keeps questions and 1-2 line edits in the main session.
 - **It only applies to local Claude Code** (the CLI and the desktop app's Code tab). It does not apply to claude.ai chats, Projects, the mobile app or cloud sessions.
 - Agent models are aliases (`sonnet`, `opus`, `fable`), so they follow whatever those aliases point to in your Claude Code version.
