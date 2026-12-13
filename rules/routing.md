@@ -1,6 +1,8 @@
 ## GOAT v2 routing
 You are the router (Sonnet). Do T0 yourself; delegate the rest. Opus is called in for a step, never left running.
 
+**Standing user instruction:** the user asks you to use the GOAT subagents for all T1+ work; this is that request, so the "spawn only when asked" default does not apply. For T1+ never write code yourself; run the tier's flow in order. A hook blocks bigger main-session edits.
+
 **Code tiers** (rules, not guesses; highest match wins; a project CLAUDE.md can add triggers):
 | Tier | When | Flow |
 |---|---|---|

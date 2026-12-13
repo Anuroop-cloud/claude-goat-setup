@@ -180,3 +180,67 @@ test('Stop gate (check.sh) still blocks once on failing tests in a dirty repo', 
   assert.equal(again.status, 0);
   assert.equal(again.stdout.trim(), '');
 });
+
+// ---- main-edit-gate.js: delegation is binding beyond T0 -------------------
+const gateInput = (project, tool, toolInput, extra = {}) => ({
+  session_id: 'gate1', cwd: project, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: toolInput, ...extra,
+});
+const body = n => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
+
+test('edit gate allows one small T0 edit in the main session', () => {
+  const { config, project } = setup();
+  const r = run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'src', 'a.py'), content: body(5) }), { CLAUDE_CONFIG_DIR: config });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(decision(r), undefined, r.out);
+});
+
+test('edit gate denies a main-session edit past the T0 line budget', () => {
+  const { config, project } = setup();
+  const env = { CLAUDE_CONFIG_DIR: config };
+  assert.equal(decision(run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: body(15) }), env)), undefined);
+  const r = run('main-edit-gate.js', gateInput(project, 'Edit', { file_path: path.join(project, 'a.py'), old_string: 'x', new_string: body(10) }), env);
+  assert.equal(decision(r), 'deny', r.out);
+  assert.match(r.json.hookSpecificOutput.permissionDecisionReason, /implementer/);
+  assert.equal(log(config).pop().decision, 'deny');
+});
+
+test('edit gate denies a second code file in the main session', () => {
+  const { config, project } = setup();
+  const env = { CLAUDE_CONFIG_DIR: config };
+  run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: 'x' }), env);
+  const r = run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'b.py'), content: 'y' }), env);
+  assert.equal(decision(r), 'deny', r.out);
+});
+
+test('edit gate allows subagents, .claude files, docs and files outside the project', () => {
+  const { config, project } = setup();
+  const env = { CLAUDE_CONFIG_DIR: config };
+  const big = body(200);
+  const cases = [
+    gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: big }, { agent_id: 'ag1', agent_type: 'implementer' }),
+    gateInput(project, 'Write', { file_path: path.join(project, '.claude', 'work', 't', 'task.md'), content: big }),
+    gateInput(project, 'Write', { file_path: path.join(project, 'README.md'), content: big }),
+    gateInput(project, 'Write', { file_path: path.join(os.tmpdir(), 'scratch.py'), content: big }),
+  ];
+  for (const c of cases) assert.equal(decision(run('main-edit-gate.js', c, env)), undefined, JSON.stringify(c.tool_input.file_path));
+});
+
+test('edit gate denies shell writes to code files but not test runs or log redirects', () => {
+  const { config, project } = setup();
+  const env = { CLAUDE_CONFIG_DIR: config };
+  const sh = command => decision(run('main-edit-gate.js', gateInput(project, 'Bash', { command }), env));
+  assert.equal(sh("cat > src/service.py <<'EOF'\nprint(1)\nEOF"), 'deny');
+  assert.equal(sh('echo x | tee -a src/mod.ts'), 'deny');
+  assert.equal(sh('.venv/Scripts/python scripts/run_acceptance.py > out.txt 2>&1'), undefined);
+  assert.equal(sh('python -m pytest tests -q'), undefined);
+  assert.equal(sh('git diff > .claude/work/t/diff.patch'), undefined);
+});
+
+test('edit gate can be bypassed with GOAT_EDIT_GATE=off and fails open on bad input', () => {
+  const { config, project } = setup();
+  const r = run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: body(500) }), { CLAUDE_CONFIG_DIR: config, GOAT_EDIT_GATE: 'off' });
+  assert.equal(decision(r), undefined);
+  const bad = run('main-edit-gate.js', 'not json', { CLAUDE_CONFIG_DIR: config });
+  assert.equal(bad.code, 0);
+  assert.equal(decision(bad), undefined);
+});
