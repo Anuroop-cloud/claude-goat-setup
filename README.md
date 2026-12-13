@@ -1,212 +1,388 @@
-# claude-goat-routing
+# claude-goat-setup: GOAT orchestrator v2
 
-Model routing for Claude Code: a small, cheap model decides how hard a task is, then hands it to the right model and effort level, and a verifier checks the result before Claude stops.
+A global Claude Code setup that routes every task to the cheapest model that can do it well, hands work between agents without losing context, and checks which model really ran.
 
-## What it does
+Install it once into `~/.claude` and it applies to every project you open in local Claude Code.
 
-GOAT adds six subagents, a routing section in `~/.claude/CLAUDE.md` and two hooks. Claude handles questions and one- or two-line edits itself. For anything bigger, it asks **triage** (Sonnet, low effort) to classify the task. Triage returns `quick`, `build` or `deep` plus a risk level and the checks to run. The matching worker does the change and ends with a REPORT block (files changed, files read, tests PASS, FAIL or NOT RUN, assumptions, anything left undone), and **verifier** runs the checks and answers PASS or FAIL with a failure type: diligence, capability, environment or none. On FAIL there is one retry, either at higher effort or on the next model up, chosen by that failure type; an environment failure is not retried. A Stop hook keeps Claude from finishing while the repo's tests fail. A SubagentStop hook logs every routing decision so you can see what actually ran.
+> **v2 status:** the code is tested (36 automated tests, CI on Linux, Windows and macOS). It has **not yet been run in real Claude Code sessions**. The cost effects below are design goals to measure, not results. [v1's measured runs](#v1-history-and-results) are kept at the end.
+
+## Contents
+
+- [The problem](#the-problem)
+- [Design goals](#design-goals)
+- [Architecture](#architecture)
+- [How a task is routed](#how-a-task-is-routed)
+- [Agent roster](#agent-roster)
+- [Handoff protocol: no lost context](#handoff-protocol-no-lost-context)
+- [Deep research (R3)](#deep-research-r3)
+- [Escalation ladder](#escalation-ladder)
+- [Observability: did routing really happen?](#observability-did-routing-really-happen)
+- [Cost model](#cost-model)
+- [Failure modes and mitigations](#failure-modes-and-mitigations)
+- [Install](#install), [Verify](#verify), [Uninstall](#uninstall)
+- [Measuring it: the A/B experiment](#measuring-it-the-ab-experiment)
+- [What changed from v1](#what-changed-from-v1)
+- [v1 history and results](#v1-history-and-results)
+- [Credits](#credits)
+
+## The problem
+
+Running everything on Opus is reliable and expensive. Pushing work down to cheaper models saves money only if three things hold:
+
+1. **The cheap model gets the right jobs.** Searching and running a test command don't need judgment. Designing a migration does.
+2. **Nothing is lost between agents.** A one-paragraph summary from a subagent is where details die: the skipped file, the test that never ran, the assumption nobody checked.
+3. **The routing actually happens.** Claude Code can silently run a subagent on the parent's model ([anthropics/claude-code#43869](https://github.com/anthropics/claude-code/issues/43869), open). If that happens you pay Opus prices for "Haiku" work and never know.
+
+v1 handled the first problem with an LLM triage step. v2 handles all three.
+
+## Design goals
+
+| Goal | How v2 meets it |
+|---|---|
+| Opus only where judgment pays | Opus plans, reviews, synthesizes research and takes escalations. It never runs as a long-lived worker. |
+| Haiku only where judgment doesn't matter | Haiku searches, looks up single facts, runs tests through a script and writes docs. It never decides PASS or FAIL by reading output. |
+| Nothing lost at handoffs | One task folder per task. Every agent writes a full report file. Test results are a script's JSON plus the full log, never a paraphrase. |
+| Routing is checked, not trusted | A hook blocks launches that would inherit the parent model and logs what each subagent asked for and what actually served it. |
+| Works across all projects | Installed globally. A project adds its own heavy triggers in its CLAUDE.md. |
+| Safe to install and remove | Backs up every file it touches, keeps your settings, removes only what it added, has a dry run. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U([You]) --> R["Main session = router<br/>Sonnet 5.5, medium<br/>follows the GOAT block in ~/.claude/CLAUDE.md"]
+
+    subgraph Agents["11 subagents in ~/.claude/agents, each with a pinned model and effort"]
+        direction TB
+        subgraph H["Haiku, low: no judgment"]
+            EX[Explore]
+            RQ[researcher-quick]
+            TR[test-runner]
+            DW[doc-writer]
+        end
+        subgraph S["Sonnet: building"]
+            IM["implementer, medium"]
+            RS["researcher, medium"]
+            DB["debugger, high"]
+        end
+        subgraph O["Opus: judgment, called in for one step"]
+            PL["planner, medium"]
+            RV["reviewer, high"]
+            SR["security-reviewer, high"]
+            SY["synthesizer, high"]
+        end
+    end
+
+    R -->|Agent tool| Agents
+    Agents <-->|read and write| W[("Task folder<br/>.claude/work/slug/<br/>task.md, reports/, logs/")]
+    TR -->|runs| GT["goat-task test<br/>exit code, verbatim<br/>failures, full log"]
+    GT --> W
+
+    subgraph Hooks["Hooks in ~/.claude/hooks/goat"]
+        G["agent-guard<br/>PreToolUse: blocks parent-model launches"]
+        SV["agent-served<br/>PostToolUse: logs served model"]
+        ST["log-subagent<br/>SubagentStop: model from transcript"]
+        CK["check.sh<br/>Stop: test gate"]
+    end
+    R -.-> G
+    R -.-> SV
+    Agents -.-> ST
+    R -.-> CK
+    G --> L[("routing-log.jsonl")]
+    SV --> L
+    ST --> L
+    L --> GU["goat-usage<br/>expected vs served model,<br/>tokens by model, Opus share"]
+```
+
+What gets installed (`$CLAUDE_CONFIG_DIR` or `~/.claude`):
+
+| Path | What it is |
+|---|---|
+| `agents/*.md` | The 11 agents |
+| `skills/goat-handoff/` | The handoff protocol every working agent preloads, plus the task template |
+| `skills/goat-research/` | The R3 deep research procedure |
+| `hooks/goat/*` | Guard, served-model logger, stop logger, work-only write guard, test gate |
+| `goat/bin/goat-task.js` | Task folders, test runs, diffs, handoff checks |
+| `goat/bin/goat-usage.js` | Usage and served-model report |
+| `CLAUDE.md` | The routing block (about 340 words, loaded on every main-session turn) between `<!-- goat:start -->` markers |
+| `settings.json` | Four hook entries; `model: sonnet`, `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` and `CLAUDE_CODE_FORK_SUBAGENT=0`, each only if you haven't set it |
+
+## How a task is routed
+
+Routing is rules, not a guess. v1 asked an LLM to classify each task, which cost a subagent call per task and once sent a one-line auth change to the cheapest worker. v2's router (the main session) applies a fixed table, and the highest matching tier wins.
 
 ```mermaid
 flowchart TD
-    A[You give a task<br/>main session] --> B{Question or<br/>1-2 line edit?}
-    B -- yes --> M[Main session does it itself<br/>no subagents]
-    B -- no --> T[triage<br/>Sonnet low<br/>reads its MEMORY.md]
-    T -->|route: quick| Q[quick<br/>Sonnet medium]
-    T -->|route: build| W[build<br/>Opus medium]
-    T -->|route: deep| D[deep<br/>Opus high]
-    Q --> V[verifier<br/>Sonnet medium<br/>runs checks, never edits]
-    W --> V
-    D --> V
-    V -->|PASS| S{Stop hook:<br/>repo has .claude/test-command<br/>and changed files?}
-    S -- no --> Done([Done])
-    S -->|"yes, tests pass"| Done
-    S -->|"yes, tests fail"| Block[Blocks once:<br/>agent must fix] --> V
-    V -->|FAIL| R{Already retried?}
-    R -- yes --> You([Stop and report to you<br/>with both FAIL logs])
-    R -- no --> K{Why did it fail?}
-    K -->|"diligence:<br/>skipped work or no tests"| E[Same agent,<br/>effort one level up]
-    K -->|"environment:<br/>a check could not run"| Env([No retry:<br/>report what could not run])
-    K -->|"capability:<br/>full context, still wrong"| N[Next model at default:<br/>quick to build,<br/>build or deep to xdeep: Opus xhigh]
-    E --> V
-    N --> V
-    N -.-> L[triage saves one line:<br/>task pattern to route that worked]
-    L -.->|next similar task| T
-    V -.-> Log[(SubagentStop hook logs<br/>agent_type, effort, model<br/>to routing-log.jsonl)]
+    A([Task]) --> Q{"Question, typo, rename,<br/>config value, or one file<br/>under ~20 lines?"}
+    Q -- yes --> T0["T0: router does it itself<br/>no subagents"]
+    Q -- no --> RS{Research question?}
+    RS -- one fact --> R1["R1: researcher-quick<br/>Haiku"]
+    RS -- how-to or compare --> R2["R2: researcher<br/>Sonnet"]
+    RS -- "architecture, novel,<br/>conflicting sources" --> R3["R3: goat-research skill<br/>parallel researchers, Opus synthesizer"]
+    RS -- no, it is code --> D{Docs only?}
+    D -- yes --> DW["doc-writer<br/>Haiku"]
+    D -- no --> P{"Prod, real-data migration,<br/>destructive data op, security?"}
+    P -- yes --> T3["T3: planner, implementer, test-runner,<br/>reviewer, security-reviewer,<br/>and your approval before irreversible steps"]
+    P -- no --> HT{"Heavy trigger?<br/>auth, tenant/user isolation, concurrency,<br/>retries, idempotency, schema, money,<br/>public API, over 3 files or ~150 lines,<br/>cause unknown after one failed fix"}
+    HT -- yes --> T2["T2: planner, Opus → implementer →<br/>test-runner → reviewer, Opus"]
+    HT -- no --> T1["T1: Explore if location unknown →<br/>implementer → test-runner"]
 ```
 
-Dotted lines are side effects: the routing-log line is written on every subagent run, the triage memory line only after an escalation.
+A project can add its own triggers in its CLAUDE.md. [`templates/project-CLAUDE.md`](templates/project-CLAUDE.md) shows how, for example making anything that touches tenant, portal, report or user scoping always T3.
 
-## The setup at a glance
+## Agent roster
+
+| Agent | Model | Effort | Tools | Job | Why this model |
+|---|---|---|---|---|---|
+| Explore | haiku | low | Read, Grep, Glob | Find files and code; returns paths and short summaries | Search needs recall, not judgment. Overrides the built-in Explore, which runs on Opus on subscription plans. |
+| researcher-quick | haiku | low | + WebSearch, WebFetch | One fact with its source | A lookup checked against a cited source |
+| researcher | sonnet | medium | + Write | Notes on one sub-question, with sources | Has to judge which sources to trust |
+| synthesizer | opus | high | Read, WebFetch (2 max), Write | Turns researcher notes into a decision | The one research step where depth pays |
+| planner | opus | medium | Read, Bash, Write | Writes the plan into task.md, flags what needs your approval | A bad plan wastes every later step |
+| implementer | sonnet | medium | Read, Edit, Write, Bash | Makes the change and saves the full diff | Sonnet 5.5 at high effort solved 87.6% of a coding benchmark at half Opus medium's cost per solved task ([table](#why-these-models)). It starts at medium; the ladder raises effort before it changes model. |
+| test-runner | haiku | low | Bash, Read, Write | Runs `goat-task test`, copies failures verbatim | The script decides PASS/FAIL from the exit code; Haiku only copies |
+| debugger | sonnet | high | Read, Bash, Write | Diagnoses failures, never edits | Needs reasoning; high effort is cheaper than switching to Opus |
+| reviewer | opus | high | Read, Bash, Write | Reads the task, every report, the full diff and the test JSON; blocking issues only | Catching what Sonnet missed is the point |
+| security-reviewer | opus | high | same | Auth, isolation, injection, secrets, data exposure | Same, on the riskiest code |
+| doc-writer | haiku | low | Read, Edit, Write | Docs with no behaviour change | Low-stakes text that a reviewer can catch |
+
+Agents that read code but must not change it (reviewers, test-runner, debugger, planner, researchers, synthesizer) carry an agent-scoped hook that denies any write outside `.claude/work/`. Read-mostly agents set `omitClaudeMd: true` so they don't pay for your CLAUDE.md on every turn; the router restates any project rule they need.
+
+**On Haiku.** v1 used no Haiku workers, because Anthropic's numbers show Haiku subagents losing quality on coding and defect search. v2 keeps that rule for anything that writes code or judges it. Haiku only gets jobs where a wrong answer is caught mechanically: a search that finds nothing useful, a script's exit code, a fact with a cited source. If it costs quality in practice, changing `model: haiku` to `sonnet` in one agent file is the fix.
+
+## Handoff protocol: no lost context
+
+Every T1+ task gets a folder, created by `goat-task new <slug>`:
+
+```
+.claude/work/<slug>/
+  task.md     goal, acceptance criteria, constraints, do-not-touch, decisions,
+              files read (with line ranges), plan, one section per agent
+  reports/    one full report per agent run: planner.md, implementer.md, ...
+  logs/       test-1.log + test-1.json, diff-1.patch, ...
+```
+
+The folder is added to `.git/info/exclude`, so it is never committed.
 
 ```mermaid
-mindmap
-  root((GOAT routing))
-    Files in ~/.claude
-      agents
-        triage: Sonnet low
-        quick: Sonnet medium
-        build: Opus medium
-        deep: Opus high
-        xdeep: Opus xhigh
-        verifier: Sonnet medium
-      CLAUDE.md routing rules
-        skip triage for small tasks
-        domain beats size
-        never pass a model parameter
-        one retry, then stop
-      hooks/goat
-        check.sh
-        log-subagent.js
-      settings.json
-        Stop hook: test gate
-        SubagentStop hook: routing log
-      settings.json model: your own choice, untouched by the installer
-      per repo
-        .claude/test-command
-        .claude/agent-memory/triage
-    Escalation rules
-      diligence: more effort
-      capability: bigger model
-      environment: no retry, tell you
-      second FAIL: back to you
-    Where it applies
-      Yes
-        terminal
-        Desktop local sessions
-        VS Code extension
-      No
-        claude.ai chats
-        claude.ai Projects
-        cloud sessions
-    Monitoring
-      Is it routing?
-        /tasks
-        routing-log.jsonl
-        triage MEMORY.md
-      Is it saving?
-        /usage cost by model
-        /usage cache hit rate
-        escalation rate
-        baseline week vs routed week
-    Do not set
-      CLAUDE_CODE_EFFORT_LEVEL
-      CLAUDE_CODE_SUBAGENT_MODEL_FORCE
+sequenceDiagram
+    autonumber
+    participant R as Router (Sonnet)
+    participant W as Task folder
+    participant P as planner (Opus)
+    participant I as implementer (Sonnet)
+    participant T as test-runner (Haiku)
+    participant V as reviewer (Opus)
+
+    R->>W: goat-task new fix-login, fill goal, criteria, constraints
+    R->>P: folder path
+    P->>W: read task.md, write Plan and reports/planner.md
+    P-->>R: STATUS, report path, SUMMARY, UNSURE count
+    R->>I: folder path
+    I->>W: read task.md and planner.md, change code
+    I->>W: goat-task diff, write reports/implementer.md
+    I-->>R: STATUS, report path, UNSURE 1
+    Note over R: UNSURE above 0, so the router reads<br/>implementer.md before moving on
+    R->>T: folder path
+    T->>W: goat-task test writes logs/test-1.log and test-1.json
+    T-->>R: STATUS from exit code, failing lines verbatim
+    R->>V: folder path
+    V->>W: read task.md, ALL reports, full diff, test JSON
+    V-->>R: PASS, or FAIL with blocking issues in reviewer.md
 ```
 
-## Routing table
+The rules that stop details from disappearing:
 
-| Agent | Model | Effort | Why |
-|---|---|---|---|
-| triage | sonnet | low | Classification is a short, cheap job. Read-only tools, JSON-only reply, project memory of routes that worked. |
-| quick | sonnet | medium | Small, well-specified 1-2 file changes don't need Opus. |
-| build | opus | medium | Normal features and bug fixes. Opus at its default effort is the everyday workhorse. |
-| deep | opus | high | Architecture, migrations, auth, payments, data isolation, or anything unclear: read widely, think longer. |
-| xdeep | opus | xhigh | Escalation-only: runs after a verified FAIL with failure type capability on build or deep work, where the previous agent had full context. Same model as deep at the highest effort, with the failure evidence (the first REPORT and the FAIL log). Triage never routes to it. Fable 5.2 would be stronger; switching xdeep to `model: fable` is a one-line change once the account has usage credits. |
-| verifier | sonnet | medium | Runs the checks and reads the diff. Read and Bash only, never edits. |
+- **Short summary and full report, always both.** The summary (STATUS, report path, at most 10 lines, a mandatory `UNSURE: n` line) is for routing. The report has Status, What I did, Output, Reasoning, Evidence and a required **Unsure or skipped** section. The router reads the full report whenever UNSURE is above zero, and decides from reports and logs, never from summaries alone.
+- **Tests are a script, not a reading.** `goat-task test` runs the command with stdout and stderr in one log and writes JSON with the exit code, `PASS` / `FAIL` / `NOT RUN` (exit 127 or no command), up to 80 failure lines copied verbatim with line numbers, the last 40 lines, and the log path. It exits with the test's own exit code. No model decides whether tests passed.
+- **The reviewer reads everything:** the task, every report, the whole diff (including new files) and the test JSON.
+- **task.md is a state file, not a log.** Agents rewrite their own section, record paths and line ranges instead of pasting file contents, and keep it under 1,500 words. `goat-task check <slug>` flags missing sections, an unfilled goal and reports without "Unsure or skipped".
 
-Triage has one rule that beats size: a change that touches auth, payments, migrations or tenant/user data isolation is always `deep` and high risk, even if it is one line. This was added after a test in which triage sent a one-line auth change to `quick` (see Results).
+## Deep research (R3)
+
+For research that needs depth (an architecture choice, a novel problem, conflicting sources), the `goat-research` skill spreads the reading across parallel Sonnet workers and keeps the single expensive step for the end:
+
+```mermaid
+flowchart LR
+    Q([Research question]) --> F["goat-task new<br/>split into 2-3 sub-questions"]
+    F --> A1["researcher 1<br/>Sonnet"]
+    F --> A2["researcher 2<br/>Sonnet"]
+    F --> A3["researcher 3<br/>Sonnet"]
+    A1 --> C{Gaps or BLOCKED?}
+    A2 --> C
+    A3 --> C
+    C -- yes, once --> RR["rerun that researcher<br/>with the gap named"] --> C
+    C -- no --> S["synthesizer<br/>Opus, high effort<br/>reads all notes, may fetch 2 sources"]
+    S --> O(["Decision, reasons, rejected options,<br/>confidence, everything unsure"])
+```
+
+The researchers are launched in one message so they run in parallel. Each writes notes of at most 300 words with sources. Only the synthesizer runs on Opus, and it reads notes, not raw pages.
 
 ## Escalation ladder
 
-| What went wrong | Retry |
-|---|---|
-| Diligence (skipped a file, didn't run tests, stopped early) | Same agent, effort one level above its default (quick high, build high, deep xhigh) |
-| Capability (full context, still wrong) | Next model at its default effort (quick to build; build or deep to xdeep) |
-| Environment (a check could not run: missing tool, denied command) | No retry; you get a report of what couldn't run |
-| The retry also fails | Stop and report to you with both FAIL logs |
+```mermaid
+flowchart TD
+    F([A step fails]) --> S1["1. Retry the same agent once,<br/>with the error and the log path"]
+    S1 -- fails --> S2["2. Test failure: debugger, Sonnet high, diagnoses,<br/>then implementer at effort one level up"]
+    S2 -- fails --> S3["3. implementer with model: opus<br/>the only time the router passes a model"]
+    S3 -- fails --> S4(["4. Stop. Record what was tried under<br/>Escalations in task.md and ask you"])
+    RF([Review FAIL]) --> RI["implementer with reviewer.md"]
+    RI -- second FAIL --> RO["implementer on opus"]
+    RO -- still FAIL --> S4
+```
 
-The failure type comes from the verifier's reply, in its `Failure type` line. Every retry gets the task, the triage JSON, the first worker's REPORT and the verifier's FAIL log, so it is never a blind repeat. xdeep is escalation-only: triage still routes only to quick, build or deep.
+Effort goes up before the model does, because Sonnet at high effort costs far less than Opus. There are at most two review loops.
+
+## Observability: did routing really happen?
+
+Issue [#43869](https://github.com/anthropics/claude-code/issues/43869) reports subagents running on the parent model whatever their settings. Also, `CLAUDE_CODE_SUBAGENT_MODEL` overrides agent-file models, and the built-in `general-purpose` and `Plan` agents inherit the parent model. v2 doesn't assume routing works; it checks.
+
+| Hook | Event | What it does |
+|---|---|---|
+| `agent-guard.js` | PreToolUse on `Agent` | Logs every launch: agent type, requested model, model in the agent file, expected model, effort. **Denies** a launch that would inherit the parent model (built-in general-purpose or Plan, no agent type, or an agent file with no model) unless a model is passed. Bypass with `GOAT_GUARD=off`. Fails open on bad input. |
+| `agent-served.js` | PostToolUse on `Agent` | Logs `resolvedModel` and `modelsUsed` from the tool result, and warns you in the session on a mismatch. |
+| `log-subagent.js` | SubagentStop | Logs the model read from the subagent's own transcript, for background subagents that PostToolUse doesn't see. |
+
+```bash
+node ~/.claude/goat/bin/goat-usage.js --since 24h
+node ~/.claude/goat/bin/goat-usage.js --project my-app --json
+node ~/.claude/goat/bin/goat-usage.js --prices prices.json   # adds a cost column; no prices are built in
+```
+
+goat-usage reads your session transcripts (counting each API message once), totals tokens by model, splits main session from subagents, reports the **Opus share of all tokens**, and lists each subagent run with its expected and served model, marking mismatches.
+
+## Cost model
+
+These are the levers. None has been measured yet for v2.
+
+| Lever | Expected effect | Risk it brings | How it's contained |
+|---|---|---|---|
+| Sonnet router instead of an Opus main session | Every main-session token at Sonnet price | Weaker judgment while routing | Routing is a fixed table; judgment steps go to Opus agents |
+| Opus only for plan, review, synthesis, escalation | Opus tokens limited to short, high-value steps | A risky change skips review | Heavy triggers force T2/T3; projects add their own |
+| Haiku for search, lookups, test runs, docs | Cheapest model on the highest-volume, lowest-judgment calls | Missed search results, sloppy docs | Haiku never judges PASS/FAIL; reviewers read the diff |
+| No LLM triage call | One fewer subagent per task | Rules misclassify an unusual task | Highest tier wins; a failed fix raises the tier |
+| `omitClaudeMd` on read-mostly agents | Smaller context per turn | Agent misses a project rule | Router restates rules it needs |
+| Spawn depth 1, no forks | No nested agents, no full-context forks on the parent model | Less parallelism | Parallel launches from the router still work (R3) |
+| Full reports instead of summaries | A little more output | n/a | Fewer wrong decisions and redo loops is the point |
+
+Subagents have fixed overhead: each starts fresh and re-reads files. For small tasks that overhead can exceed the savings, which is why T0 keeps small work in the router.
+
+## Failure modes and mitigations
+
+| What can go wrong | What v2 does |
+|---|---|
+| A subagent silently runs on the parent model (#43869) | The guard blocks the common inherit cases, the served hook warns on every mismatch, goat-usage lists them |
+| `CLAUDE_CODE_SUBAGENT_MODEL`, `..._FORCE` or `CLAUDE_CODE_EFFORT_LEVEL` is set | The installer warns: they override per-agent settings |
+| Built-in Explore runs on Opus | GOAT ships a user agent named exactly `Explore` that pins Haiku |
+| A summary hides a skipped step | Mandatory UNSURE line; the router reads the report when it's above zero; reports must have "Unsure or skipped" |
+| A model misreads test output | PASS/FAIL comes from the exit code in goat-task's JSON; failure lines are copied verbatim |
+| A reviewer edits code | The work-only hook denies writes outside `.claude/work/` |
+| Retry loops burn tokens | One retry per rung, two review loops at most, then stop and ask |
+| The router moves on before a background subagent finishes | `CLAUDE_CODE_FORK_SUBAGENT=0`, so the router waits for results |
+| The guard itself breaks | It fails open, and `GOAT_GUARD=off` turns it off |
+| Install clobbers your config | Backups of every changed file, a conflict check, your values kept, `--dry-run` |
+
+What v2 cannot fix: routing still depends on the router following CLAUDE.md, and a mismatch can only be reported after the subagent has run.
 
 ## Install
 
-Requirements: Claude Code, `node` (any current LTS), `git`. On Windows, Claude Code runs hooks with Git Bash, which comes with Git for Windows.
+Requirements: Claude Code (agent `effort` and `omitClaudeMd` need a recent version; older versions ignore fields they don't know), `node` 18 or newer, `git`. On Windows, Claude Code runs hooks with Git Bash.
 
 ```bash
-git clone <this repo> && cd claude-goat-routing
-./install.sh            # macOS, Linux, Git Bash
+git clone https://github.com/Anuroop-cloud/claude-goat-setup && cd claude-goat-setup
+./install.sh --dry-run     # see what would change
+./install.sh               # macOS, Linux, Git Bash
 ```
 
 ```powershell
-.\install.ps1           # Windows PowerShell
+.\install.ps1 -DryRun
+.\install.ps1
 ```
 
-The installer writes to `$CLAUDE_CONFIG_DIR` if it is set, otherwise `~/.claude`:
+The installer:
 
-- copies the six agents (triage, quick, build, deep, xdeep, verifier) to `agents/`. An agent that an earlier install put there but the repo no longer ships (for example `escalate`, now `xdeep`) is backed up and removed. If an agent with the same name already exists and differs, it refuses and changes nothing, unless you pass `--force` / `-Force`.
-- copies the two hook scripts to `hooks/goat/`.
-- appends the routing section to `CLAUDE.md` between `<!-- goat:start -->` and `<!-- goat:end -->`, only if the markers are not already there.
-- merges the two hook entries into `settings.json` using node. Every other key, including your `model`, stays as it was.
-- backs up every file it is about to change into `backup-goat-<timestamp>/`, and records what it did in `.goat-install.json`.
+- copies the 11 agents, 2 skills, the hook scripts and the two bin scripts, filling in their install paths;
+- adds the routing block to `CLAUDE.md` between markers, or replaces an older GOAT block in place;
+- adds four hook entries to `settings.json`, and sets `model`, spawn depth and fork mode **only if you haven't set them**, warning when yours differ;
+- refuses to overwrite an agent or skill of the same name that it didn't install, unless you pass `--force`;
+- backs up every file it changes to `backup-goat-<timestamp>/` and records what it did in `.goat-install.json`.
 
 Running it again changes nothing.
 
-### Turn on the test gate in a repo
+### Upgrading from v1
 
-The Stop hook only acts in repos that opt in. Put the test command in `.claude/test-command`:
+Run `./install.sh`. It backs up and removes the six v1 agents (triage, quick, build, deep, xdeep, verifier), replaces the routing block and adds the new hooks. Your v1 routing log stays and goat-usage still reads it.
+
+### Per project
 
 ```bash
-echo "npm test" > .claude/test-command
+echo "npm test --silent" > .claude/test-command   # turns on the Stop test gate; goat-task's default command
 ```
+
+Optionally copy [`templates/project-CLAUDE.md`](templates/project-CLAUDE.md) into the project's CLAUDE.md and edit its heavy triggers.
 
 ## Verify
 
-1. Start Claude Code in any repo and run `/agents`. You should see triage, quick, build, deep, xdeep and verifier.
-2. Give it a real task, not a question. While it runs, `/tasks` shows the subagents.
-3. Read the routing log:
-
-   ```bash
-   tail ~/.claude/routing-log.jsonl
-   ```
-
-   ```json
-   {"time":"...","cwd":"...","agent_type":"triage","effort":"low","model":"claude-sonnet-5-5"}
-   {"time":"...","cwd":"...","agent_type":"quick","effort":"medium","model":"claude-sonnet-5-5"}
-   {"time":"...","cwd":"...","agent_type":"verifier","effort":"medium","model":"claude-sonnet-5-5"}
-   ```
-
-4. Non-interactive check: `claude -p "<task>" --output-format json` and look at `modelUsage` to see which models were billed.
-5. After a FAIL, the verifier's `Failure type` line tells you which retry happened.
+1. `/agents` lists the 11 GOAT agents.
+2. Give Claude a real T1 task. `/tasks` shows the subagents while they run.
+3. `tail ~/.claude/routing-log.jsonl` shows `launch`, `served` and `stop` lines.
+4. `node ~/.claude/goat/bin/goat-usage.js --since 1h` should show Explore and test-runner served by Haiku and implementer by Sonnet. A `MISMATCH` row means routing isn't happening for that agent.
+5. Ask `Use the general-purpose agent to list files`: the guard should block it and say why.
 
 ## Uninstall
 
 ```bash
-./uninstall.sh          # or .\uninstall.ps1
+./uninstall.sh --dry-run
+./uninstall.sh             # or .\uninstall.ps1
 ```
 
-This removes exactly what was installed: the marker block, the six agents (it keeps any you edited after install unless you pass `--force`; an agent the repo no longer ships, such as an old `escalate`, is removed with a backup), the two hook scripts and the two hook entries in `settings.json`. Everything else stays. A file the installer created is deleted only if it ends up empty. Backups stay in `backup-goat-*/`.
+It removes the agents and skills (keeping any you edited, unless `--force`), the scripts, the marker block, the hook entries, and the env keys and model, but only those it set that still have the value it set. Backups stay in `backup-goat-*/`.
 
-## Results (small, single runs)
+## Measuring it: the A/B experiment
 
-These are one run each on a throwaway Node repo with one test. They show the wiring works. They are not a benchmark.
+v2 claims no savings until they're measured. The planned test builds the same "AI Document Ingestion & Processing Pipeline" twice from one starter commit:
 
-| Test | Route taken | Models billed | Cost |
+| Run | Setup |
+|---|---|
+| A | One Opus session at medium effort, no GOAT |
+| B | GOAT v2 installed |
+
+**Metric:** cost per accepted implementation. An implementation is accepted when it meets the 11-item checklist and handles the five failure scenarios (parser failure, duplicate upload, tenant leak, worker crash, bad file).
+
+For each run, record total cost (`/usage`), `goat-usage --session <id> --json` (tokens by model, Opus share, mismatches), wall time, the number of fix loops and the checklist score. One run each shows the wiring; it takes several runs each before a cost difference means anything.
+
+## What changed from v1
+
+| v1 | v2 | Why |
+|---|---|---|
+| LLM triage agent classifies every task | Rule table in the router | Saves a call per task; v1's triage once misrouted an auth change |
+| 6 agents: triage, quick, build, deep, xdeep, verifier | 11 agents by job: search, research, plan, build, test, debug, review, docs | Each model gets only the jobs it suits |
+| Workers on Opus (build, deep) | Implementer on Sonnet; Opus called in for plan, review, synthesis, escalation | Opus for one step, not as a worker |
+| Verifier reads test output | goat-task runs the tests; the exit code decides | No misread tests |
+| REPORT block in the reply | Task folder, full report files, mandatory UNSURE | No context lost at handoffs |
+| xdeep agent (Opus xhigh) | Escalation step 3: implementer with `model: "opus"` | One less agent to maintain |
+| Triage memory of routes that worked | Removed | The rule table replaces it |
+| Routing-log `model` field | Fixed: v1 read a field SubagentStop never sends, so it was always null | Now read from the transcript and from `resolvedModel` |
+| Never touched your model | Sets `model: sonnet` only if you have none | The router design assumes Sonnet; your own value is always kept |
+| No research path | R1, R2, R3 research tiers | Research needs its own routing |
+
+## v1 history and results
+
+v1 routed with an LLM triage step and Opus workers. These are one run each on a throwaway Node repo with one test. They showed the wiring worked; they are not a benchmark.
+
+| Case (11 Dec 2026) | What happened | Models billed | Cost |
 |---|---|---|---|
-| Add a one-line JSDoc comment | triage → quick → verifier, PASS | Sonnet only | $0.36 |
-| Restrict user-id validation in `auth.js` (first try) | triage → **quick**, low risk | Sonnet only | $0.20 |
-| Same task after adding the "domain beats size" rule | triage → **deep** (Opus, high) → verifier, PASS | Sonnet + Opus | $0.49 |
-| Break a test, then ask Claude to stop | Stop hook blocked once with the failing output, then allowed the stop (no loop) | n/a | n/a |
-| Dirty repo with failing tests but no `.claude/test-command` | Stop hook did nothing | n/a | n/a |
-
-In the first auth run, triage judged the change by size, not by domain. That run is the reason triage now has the domain rule.
-
-### End-to-end check, 11 Dec 2026
-
-| Case | What happened | Models billed | Cost |
-|---|---|---|---|
-| Plain question | Answered directly, no subagents (rule 1) | Sonnet | $0.06 |
-| One-line JSDoc edit | Done directly, no subagents (rule 1 covers 1-2 line edits) | Sonnet | $0.08 |
+| Plain question | Answered directly, no subagents | Sonnet | $0.06 |
+| One-line JSDoc edit | Done directly, no subagents | Sonnet | $0.08 |
 | Feature across `math.js` and `format.js` | triage build/low → build (Opus medium) → verifier PASS, 5/5 tests | Sonnet + Opus | $0.47 |
 | User-id validation in `auth.js` | triage deep/high → deep (Opus high) → verifier PASS, 6/6 tests | Sonnet + Opus | $0.48 |
-| Diligence retry (simulated FAIL, twice) | quick at medium, retried as quick at high, then stopped and reported both FAIL logs | Sonnet | $0.29 |
-| Capability step up (simulated FAIL) | quick → build (Opus), real verifier PASS, triage saved a memory line | Sonnet + Opus | $0.44 |
-| Capability escalation from build (simulated FAIL) | escalate agent (now xdeep) could not start: Fable 5.2 requires usage credits on this account (HTTP 429); main session treated it as environment and stopped. Escalate was then switched to Opus xhigh and later renamed xdeep. | Sonnet + Opus | $0.32 |
-| Test runner missing (jest not installed) | worker reported NOT RUN, verifier FAIL with failure type environment, no retry | Sonnet | $0.39 |
+| Diligence retry (simulated FAIL, twice) | quick retried at high effort, then stopped with both FAIL logs | Sonnet | $0.29 |
+| Capability step up (simulated FAIL) | quick → build (Opus), verifier PASS | Sonnet + Opus | $0.44 |
+| Test runner missing | worker reported NOT RUN, verifier FAIL (environment), no retry | Sonnet | $0.39 |
 
-Cases marked "simulated" had the verifier's first verdict overridden by the test prompt, because workers run the tests themselves and rarely fail naturally. Everything else in those runs was real.
+An earlier run sent a one-line auth change to the cheapest worker. That is why v1 added "domain beats size", and why v2's heavy triggers are fixed rules.
 
-Two bugs these runs found were fixed: a diligence retry passed the default effort instead of one level up (rule 3 now names the target effort), and the Stop hook treated a missing test runner as failing tests (it now skips exit code 127).
-
-## Why these models
+### Why these models
 
 ```mermaid
 xychart-beta
@@ -218,55 +394,45 @@ xychart-beta
 
 | Model | Effort | Solved | Cost | Run |
 |---|---|---|---|---|
-| Sonnet 5.5 | high (default) | 87.6% | $0.11 per solved task | 478 problems |
+| Sonnet 5.5 | high | 87.6% | $0.11 per solved task | 478 problems |
 | Opus 5.5 | low | 87.4% | $0.12 per solved task | 478 problems |
-| Opus 5.5 | medium (default) | 92.8% | $0.22 per solved task | 478 problems |
-| Opus 5.5 | high | 95.3% | $0.29 per task (not per solved task) | 478 problems |
+| Opus 5.5 | medium | 92.8% | $0.22 per solved task | 478 problems |
 | Opus 5.5 | high | 95.5% | $0.30 per solved task | 463 problems |
-| Fable 5.2 | low | 94.6% | $0.39 per solved task | 463 problems |
 | Fable 5.2 | high | 96.3% | $1.39 per solved task | 463 problems |
 
-Opus 5.5 at xhigh solved 96.7% at $0.74 per task (single run, 478 problems), which is why xdeep uses it.
+On a defect-search task too big for one context window, Opus 5.5 with Sonnet 5.5 subagents scored like Opus alone (F1 0.831 vs 0.827) for 31% less cost. Haiku 5.5 subagents dropped F1 to 0.677. That is why v2 keeps Haiku away from writing and judging code.
 
-The page gives no exact figures for Sonnet 5.5 at medium; it says medium scores about 7 points below high for about 59% of the cost per task. This repo's quick, verifier and triage agents use Sonnet at medium or low anyway, because those jobs are small or checkable.
-
-On a defect-search task too big for one context window, Opus 5.5 with Sonnet 5.5 subagents scored like Opus alone at medium (F1 0.831 vs 0.827) for 31% less cost. Haiku 5.5 subagents dropped F1 to 0.677, and on an internal coding benchmark Haiku subagents cut cost 32% but also cut pass rate by about 4 points. That is why no worker uses Haiku.
-
-Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence), checked Dec 2026. Vendor benchmark, not this repo's measurements.
+Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence), as recorded for v1 in Dec 2026. Vendor benchmark, not this repo's measurements.
 
 ## Known limitations
 
-- **Routing is instructions, not enforcement.** The main session follows `CLAUDE.md`. It can skip triage, and nothing technically stops it. The routing log is how you see whether it did.
-- **xdeep is Opus at xhigh, not a bigger model.** A deep task's last step is a second Opus attempt at xhigh with the failure evidence, not a stronger model. Fable 5.2 would be stronger but needs usage credits on accounts without Fable access (it failed with HTTP 429 in testing); switching is a one-line change: `model: fable` in agents/xdeep.md.
-- **Retry paths were tested with simulated verdicts.** Workers run the tests themselves, so a natural FAIL is rare; the diligence, capability and second-failure paths were exercised by overriding the first verifier verdict in the test prompt.
-- **The Stop hook is a nudge.** It blocks once per stop attempt. If Claude stops again while tests still fail, it lets it stop, so it can never trap a session. It only runs when the repo has `.claude/test-command` and uncommitted changes. It cannot tell a broken test setup from failing tests unless the runner is missing outright (exit code 127), so a misconfigured runner (for example `npx --no-install jest` without jest) still blocks once.
-- **Every subagent has overhead.** Each one starts with a fresh context and re-reads files. For tiny tasks, triage plus verifier can cost more than just doing the task. That is why rule 1 keeps questions and 1-2 line edits in the main session.
-- **It only applies to local Claude Code** (the CLI and the desktop app's Code tab). It does not apply to claude.ai chats, Projects, the mobile app or cloud sessions.
-- Agent models are aliases (`sonnet`, `opus`), so they follow whatever those aliases point to in your Claude Code version.
-
-## Design decisions and credits
-
-This setup is based on the **"Model Routing Playbook" by @donimas**. I made these changes:
-
-- **Escalation moves along one axis at a time.** Depending on why the check failed, a retry raises either effort (same agent, it stopped early or skipped tests) or the model (it had full context but was still wrong), never both. That way a retry tells you which of the two was missing.
-- **A test gate that is safe to install globally.** The Stop hook does nothing unless a repo opts in with `.claude/test-command` and has uncommitted changes. It respects `stop_hook_active`, so it blocks only once. If its JSON parser is missing it exits 1 ("test gate is OFF") rather than 2, so a broken setup never blocks Claude.
-- **The triage domain rule.** Risky domains route to `deep` regardless of size, after a measured misroute.
-- **No Haiku workers.** The cheapest worker is Sonnet at medium effort, and effort is the first thing a retry raises. See [Why these models](#why-these-models) for Anthropic's numbers.
-- **Main model left alone.** The installer never touches your `model` setting. Routing only decides which subagent and effort handle the work.
+- **Routing is instructions plus checks, not enforcement.** The router follows CLAUDE.md; the guard blocks the common bypasses and the logs show the rest.
+- **Not yet run end to end.** The hooks were tested against sample inputs shaped like the documented hook payloads, and goat-usage against sample transcripts in the documented format. Real sessions may differ.
+- **goat-usage joins runs to the routing log through `served` events.** A background subagent that PostToolUse never reports shows its served model but no expected model.
+- **Only local Claude Code.** Not claude.ai chats, Projects, the mobile app or cloud sessions.
+- Agent models are aliases (`haiku`, `sonnet`, `opus`) and follow whatever your Claude Code version maps them to.
 
 ## Repo layout
 
 ```
-agents/            six subagent definitions: triage, quick, build, deep, xdeep, verifier
-                   (installed to ~/.claude/agents/)
-hooks/check.sh     Stop hook: test gate
-hooks/log-subagent.js  SubagentStop hook: routing log
-rules/routing.md   the CLAUDE.md routing section
-settings/hooks.json  hook entries; the installer fills in the paths
-scripts/goat.js    shared install/uninstall logic (node)
-test/              installer tests (node --test, temp config dirs only)
-install.sh / install.ps1 / uninstall.sh / uninstall.ps1
+agents/               11 subagents (installed to ~/.claude/agents/)
+skills/goat-handoff/  handoff protocol and task template
+skills/goat-research/ R3 research procedure
+hooks/                agent-guard, agent-served, log-subagent, work-only, check.sh, goat-lib
+bin/                  goat-task.js, goat-usage.js (installed to ~/.claude/goat/bin/)
+rules/routing.md      the CLAUDE.md routing block
+settings/             hook entries and env/model defaults
+scripts/goat.js       install and uninstall logic (node)
+templates/            per-project CLAUDE.md example
+test/                 node:test suites (temp dirs only, never your ~/.claude)
+.github/workflows/    CI: tests on 3 OSes, dry-run install, shellcheck
 ```
+
+Run the tests with `node --test test/*.test.js`.
+
+## Credits
+
+Based on the **"Model Routing Playbook" by @donimas**. v1 added one-axis escalation, the opt-in test gate and the domain rule. v2 adds rule-based tiers, the handoff protocol, research tiers and served-model checks.
 
 ## License
 

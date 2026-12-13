@@ -10,7 +10,7 @@ active=$(printf '%s' "$input" | node -e 'let s="";process.stdin.on("data",d=>s+=
 if [ "$active" = "bad" ]; then echo "test gate is OFF (could not parse hook input)" >&2; exit 1; fi
 [ "$active" = "true" ] && exit 0
 cwd=$(printf '%s' "$input" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);process.stdout.write(j.cwd||"")})')
-[ -n "$cwd" ] && cd "$cwd" 2>/dev/null
+if [ -n "$cwd" ]; then cd "$cwd" 2>/dev/null || exit 0; fi
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$root" || exit 0
 [ -f .claude/test-command ] || exit 0
