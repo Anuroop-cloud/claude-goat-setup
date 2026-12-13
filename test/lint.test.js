@@ -31,6 +31,16 @@ function fm(text) {
   }
   return out;
 }
+// Claude Code parses frontmatter as YAML: an unquoted value containing ": " or
+// " #" breaks the whole block (a real bug this check caught in goat-research).
+function yamlSafeScalars(file, text) {
+  const block = /^---\n([\s\S]*?)\n---\n/.exec(text)[1];
+  for (const l of block.split('\n')) {
+    const m = /^([A-Za-z][\w-]*): (.+)$/.exec(l);
+    if (!m || /^['"]/.test(m[2])) continue;
+    assert.ok(!/: | #/.test(m[2]), `${file}: unquoted ${m[1]} contains ": " or " #", which is invalid YAML`);
+  }
+}
 const agents = fs.readdirSync(path.join(REPO, 'agents')).filter(f => f.endsWith('.md'));
 const skills = fs.readdirSync(path.join(REPO, 'skills'));
 
@@ -38,6 +48,7 @@ test('every agent has valid frontmatter', () => {
   const names = new Set();
   for (const f of agents) {
     const text = read(`agents/${f}`);
+    yamlSafeScalars(f, text);
     const m = fm(text);
     for (const k of Object.keys(m)) assert.ok(AGENT_FIELDS.has(k), `${f}: unknown field ${k}`);
     assert.match(m.name, /^[A-Za-z][A-Za-z0-9-]*$/, `${f}: name`);
@@ -67,6 +78,7 @@ test('read-only agents carry the work-only write guard', () => {
 test('every skill has valid frontmatter and a short description', () => {
   for (const s of skills) {
     const text = read(`skills/${s}/SKILL.md`);
+    yamlSafeScalars(s, text);
     const m = fm(text);
     for (const k of Object.keys(m)) assert.ok(SKILL_FIELDS.has(k), `${s}: unknown field ${k}`);
     assert.equal(m.name, s);

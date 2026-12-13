@@ -1,6 +1,6 @@
 ---
 name: goat-research
-description: GOAT R3 deep research. Use for architecture choices, novel problems, conflicting sources or literature reviews: parallel Sonnet gatherers, then one Opus-high synthesizer.
+description: GOAT R3 deep research. Use for architecture choices, novel problems, conflicting sources or literature reviews. Runs parallel Sonnet researchers, then one Opus synthesizer at high effort.
 argument-hint: "[question]"
 ---
 # GOAT R3 deep research
