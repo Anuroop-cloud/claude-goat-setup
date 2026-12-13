@@ -1,9 +1,18 @@
 {
   "hooks": {
-    "Stop": [
+    "PreToolUse": [
       {
+        "matcher": "Agent|Task",
         "hooks": [
-          { "type": "command", "command": "bash \"{{GOAT_HOOKS_DIR}}/check.sh\"", "timeout": 300 }
+          { "type": "command", "command": "node \"{{GOAT_HOOKS_DIR}}/agent-guard.js\"", "timeout": 15 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          { "type": "command", "command": "node \"{{GOAT_HOOKS_DIR}}/agent-served.js\"", "timeout": 15 }
         ]
       }
     ],
@@ -11,6 +20,13 @@
       {
         "hooks": [
           { "type": "command", "command": "node \"{{GOAT_HOOKS_DIR}}/log-subagent.js\"" }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash \"{{GOAT_HOOKS_DIR}}/check.sh\"", "timeout": 300 }
         ]
       }
     ]
