@@ -20,6 +20,14 @@ const { spawn, spawnSync } = require('child_process');
 const WORD_CAP = 1500;
 const FAIL_RE = /(\bFAIL(ED|URE|S)?\b|\bnot ok\b|✗|✖|×|\bError\b|Error:|AssertionError|Traceback \(most recent call last\)|\bpanic(ked)?\b|\bfailing\b|\bfailed\b|Exception\b)/;
 const MAX_FAIL_LINES = 80;
+// Run test commands with bash, like the Stop gate (hooks/check.sh) does, so one
+// .claude/test-command means the same thing to both. On Windows, Claude Code
+// needs Git Bash anyway; without bash we fall back to the system shell (cmd.exe).
+function testShell() {
+  if (process.platform !== 'win32') return 'bash';
+  const r = spawnSync('bash', ['-c', 'exit 0'], { stdio: 'ignore' });
+  return r.status === 0 ? 'bash' : true;
+}
 const TAIL_LINES = 40;
 
 const usage = () => { process.stderr.write('usage: goat-task new|test|diff|check|path <slug> [options]\n'); process.exit(2); };
@@ -103,7 +111,10 @@ function cmdTest(slug, args) {
   const fd = fs.openSync(logPath, 'w');
   const started = Date.now();
   // One fd for stdout and stderr keeps the real interleaving in the log.
-  const child = spawn(command, { shell: true, cwd: root(), stdio: ['ignore', fd, fd] });
+  const shell = testShell();
+  const child = shell === 'bash'
+    ? spawn('bash', ['-c', command], { cwd: root(), stdio: ['ignore', fd, fd] })
+    : spawn(command, { shell: true, cwd: root(), stdio: ['ignore', fd, fd] });
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, timeoutS * 1000);
   child.on('error', err => { fs.writeSync(fd, `\n[goat-task] could not start: ${err.message}\n`); });
@@ -122,6 +133,7 @@ function cmdTest(slug, args) {
     else if (signal) reason = `killed by ${signal}`;
     const out = {
       command,
+      shell: shell === 'bash' ? 'bash' : 'system shell',
       exit_code: exit,
       status,
       reason,
