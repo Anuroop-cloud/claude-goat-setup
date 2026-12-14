@@ -149,14 +149,15 @@ test('SubagentStop logger reads the served model from the subagent transcript', 
   assert.equal(e.effort, 'low');
 });
 
-test('work-only hook allows writes under .claude/work and denies the rest', () => {
+test('work-only hook allows writes under .goat/work and denies the rest', () => {
   const { project } = setup();
   const input = file => ({ cwd: project, hook_event_name: 'PreToolUse', tool_name: 'Write', agent_type: 'reviewer', tool_input: { file_path: file, content: 'x' } });
-  const ok = run('work-only.js', input(path.join(project, '.claude', 'work', 't', 'reports', 'reviewer.md')));
+  const ok = run('work-only.js', input(path.join(project, '.goat', 'work', 't', 'reports', 'reviewer.md')));
   assert.equal(decision(ok), undefined, ok.out);
-  const rel = run('work-only.js', input('.claude/work/t/reports/r.md'));
+  const rel = run('work-only.js', input('.goat/work/t/reports/r.md'));
   assert.equal(decision(rel), undefined, rel.out);
-  for (const f of [path.join(project, 'src', 'app.js'), path.join(project, '.claude', 'work-evil', 'x'), path.join(project, '.claude', 'work', '..', 'settings.json')]) {
+  for (const f of [path.join(project, 'src', 'app.js'), path.join(project, '.goat', 'work-evil', 'x'),
+    path.join(project, '.goat', 'work', '..', 'settings.json'), path.join(project, '.claude', 'work', 't', 'r.md')]) {
     const r = run('work-only.js', input(f));
     assert.equal(decision(r), 'deny', `${f} -> ${r.out}`);
   }
@@ -218,7 +219,8 @@ test('edit gate allows subagents, .claude files, docs and files outside the proj
   const big = body(200);
   const cases = [
     gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: big }, { agent_id: 'ag1', agent_type: 'implementer' }),
-    gateInput(project, 'Write', { file_path: path.join(project, '.claude', 'work', 't', 'task.md'), content: big }),
+    gateInput(project, 'Write', { file_path: path.join(project, '.goat', 'work', 't', 'task.md'), content: big }),
+    gateInput(project, 'Write', { file_path: path.join(project, '.goat', 'work', 't', 'scratch.py'), content: big }),
     gateInput(project, 'Write', { file_path: path.join(project, 'README.md'), content: big }),
     gateInput(project, 'Write', { file_path: path.join(os.tmpdir(), 'scratch.py'), content: big }),
   ];
@@ -233,7 +235,7 @@ test('edit gate denies shell writes to code files but not test runs or log redir
   assert.equal(sh('echo x | tee -a src/mod.ts'), 'deny');
   assert.equal(sh('.venv/Scripts/python scripts/run_acceptance.py > out.txt 2>&1'), undefined);
   assert.equal(sh('python -m pytest tests -q'), undefined);
-  assert.equal(sh('git diff > .claude/work/t/diff.patch'), undefined);
+  assert.equal(sh('git diff > .goat/work/t/diff.patch'), undefined);
 });
 
 test('edit gate can be bypassed with GOAT_EDIT_GATE=off and fails open on bad input', () => {
@@ -245,54 +247,150 @@ test('edit gate can be bypassed with GOAT_EDIT_GATE=off and fails open on bad in
   assert.equal(decision(bad), undefined);
 });
 
-// ---- review-gate.js: T2 review is binding ---------------------------------
+// ---- review-gate.js (v3): review of the final diff is binding ------------
 const stopInput = (project, extra = {}) => ({ session_id: 'rg1', cwd: project, hook_event_name: 'Stop', stop_hook_active: false, ...extra });
-function logLaunches(config, types, sid = 'rg1') {
+function logEvents(config, events, sid = 'rg1') {
   const f = path.join(config, 'routing-log.jsonl');
-  fs.appendFileSync(f, types.map(t => JSON.stringify({ time: new Date().toISOString(), event: 'launch', session_id: sid, subagent_type: t, decision: 'allow' })).join('\n') + '\n');
+  fs.appendFileSync(f, events.map((ev, i) => {
+    const [kind, type] = ev.split(':');
+    const base = { time: new Date(Date.now() + 1000 + i).toISOString(), session_id: sid };   // session starts after the repo's first commit
+    return JSON.stringify(kind === 'stop' ? { ...base, event: 'stop', agent_type: type } : { ...base, event: 'launch', subagent_type: type, decision: 'allow' });
+  }).join('\n') + '\n');
+}
+// A launch immediately followed by its stop, for each type.
+const done = types => types.flatMap(t => [`launch:${t}`, `stop:${t}`]);
+function gitRepo() {
+  const { config, project } = setup();
+  fs.rmSync(path.join(project, '.git'), { recursive: true });
+  const g = (args, env = {}) => spawnSync('git', args, { cwd: project, encoding: 'utf8', env: { ...process.env, ...env } });
+  g(['init', '-q']); g(['config', 'user.email', 't@example.com']); g(['config', 'user.name', 't']);
+  fs.writeFileSync(path.join(project, 'app.py'), 'x = 1\n');
+  g(['add', '.']); g(['commit', '-qm', 'init']);
+  return { config, project, g };
+}
+function touch(file, secondsFromNow) {
+  const t = new Date(Date.now() + secondsFromNow * 1000);
+  fs.utimesSync(file, t, t);
+}
+function taskFolder(project, { tier = 'T2', escalation = '' } = {}) {
+  const dir = path.join(project, '.goat', 'work', 't');
+  fs.mkdirSync(path.join(dir, 'reports'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'task.md'), `# Task: t\nTier: ${tier}\n## Goal\ng\n## Escalations\n${escalation || '<step reached on the ladder>'}\n`);
+  return dir;
+}
+function codeChange(project, secondsFromNow = 0) {
+  const f = path.join(project, 'app.py');
+  fs.writeFileSync(f, 'x = 2\n');
+  touch(f, secondsFromNow);
+}
+function review(dir, verdict, secondsFromNow) {
+  const f = path.join(dir, 'reports', 'reviewer.md');
+  fs.writeFileSync(f, `# reviewer report: t\nVerdict: ${verdict}\n## Unsure or skipped\nnothing\n`);
+  touch(f, secondsFromNow);
 }
 const blocked = r => !!(r.json && r.json.decision === 'block');
+const gate = (config, project, extra) => run('review-gate.js', stopInput(project, extra), { CLAUDE_CONFIG_DIR: config });
 
-test('review gate blocks a T2 session that finishes without a reviewer', () => {
-  const { config, project } = setup();
-  logLaunches(config, ['planner', 'implementer', 'test-runner']);
-  const r = run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config });
+test('review gate blocks heavy work (Tier T2, no planner) that changed code with no review', () => {
+  const { config, project } = gitRepo();
+  taskFolder(project);
+  logEvents(config, done(['implementer', 'test-runner']));
+  codeChange(project);
+  const r = gate(config, project);
   assert.equal(r.code, 0, r.err);
   assert.ok(blocked(r), r.out);
-  assert.match(r.json.reason, /reviewer/);
+  assert.match(r.json.reason, /no reviewer report/);
 });
 
-test('review gate allows a T2 session whose reviewer ran after the last implementer', () => {
-  const { config, project } = setup();
-  logLaunches(config, ['planner', 'implementer', 'test-runner', 'reviewer']);
-  assert.equal(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config })), false);
+test('review gate allows a PASS review newer than the last code change', () => {
+  const { config, project } = gitRepo();
+  const dir = taskFolder(project);
+  logEvents(config, done(['implementer', 'test-runner', 'reviewer']));
+  codeChange(project, -10);
+  review(dir, 'PASS', -5);
+  assert.equal(blocked(gate(config, project)), false);
 });
 
-test('review gate blocks again when the implementer ran after the last review', () => {
-  const { config, project } = setup();
-  logLaunches(config, ['planner', 'implementer', 'reviewer', 'implementer']);
-  assert.ok(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config })));
+test('review gate blocks when code changed after the review, whatever the launch order', () => {
+  const { config, project } = gitRepo();
+  const dir = taskFolder(project);
+  logEvents(config, done(['implementer', 'reviewer']));    // launch order alone would pass in v2
+  review(dir, 'PASS', -10);
+  codeChange(project, -5);
+  const r = gate(config, project);
+  assert.ok(blocked(r), r.out);
+  assert.match(r.json.reason, /older than the last code change/);
 });
 
-test('review gate ignores T0/T1 sessions and other sessions', () => {
-  const { config, project } = setup();
-  logLaunches(config, ['implementer', 'test-runner']);           // T1: no planner
-  logLaunches(config, ['planner', 'implementer'], 'other');      // another session
-  assert.equal(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config })), false);
-  assert.equal(blocked(run('review-gate.js', stopInput(project, { session_id: 'none' }), { CLAUDE_CONFIG_DIR: config })), false);
+test('review gate counts a committed change after the review', () => {
+  const { config, project, g } = gitRepo();
+  const dir = taskFolder(project);
+  logEvents(config, done(['implementer', 'reviewer']));
+  review(dir, 'PASS', -3600);
+  codeChange(project, -3600);                                // file time says "before the review"...
+  const later = new Date(Date.now() + 5000).toISOString();
+  g(['commit', '-qam', 'change'], { GIT_COMMITTER_DATE: later, GIT_AUTHOR_DATE: later });   // ...but it was committed after it
+  assert.ok(blocked(gate(config, project)));
 });
 
-test('review gate gives up after 2 blocks, honours the bypass and fails open', () => {
-  const { config, project } = setup();
-  logLaunches(config, ['planner', 'implementer']);
-  const env = { CLAUDE_CONFIG_DIR: config };
-  assert.ok(blocked(run('review-gate.js', stopInput(project), env)));
-  assert.ok(blocked(run('review-gate.js', stopInput(project), env)));
-  assert.equal(blocked(run('review-gate.js', stopInput(project), env)), false);
-  const { config: c2, project: p2 } = setup();
-  logLaunches(c2, ['planner', 'implementer']);
-  assert.equal(blocked(run('review-gate.js', stopInput(p2), { CLAUDE_CONFIG_DIR: c2, GOAT_REVIEW_GATE: 'off' })), false);
-  const bad = run('review-gate.js', 'not json', env);
+test('review gate: a FAIL review blocks unless task.md has an Escalations entry', () => {
+  const { config, project } = gitRepo();
+  const dir = taskFolder(project);
+  logEvents(config, done(['implementer', 'reviewer']));
+  codeChange(project, -10);
+  review(dir, 'FAIL', -5);
+  const r = gate(config, project);
+  assert.ok(blocked(r), r.out);
+  assert.match(r.json.reason, /FAIL/);
+  taskFolder(project, { escalation: '- step 4: two review loops failed; asked the user' });
+  assert.equal(blocked(gate(config, project)), false);
+});
+
+test('review gate waits, uncounted, while a GOAT agent is still running (round 2 bug)', () => {
+  const { config, project } = gitRepo();
+  taskFolder(project);
+  logEvents(config, ['launch:planner', 'stop:planner', 'launch:implementer']);   // implementer in the background
+  codeChange(project);
+  for (let i = 0; i < 5; i++) assert.equal(blocked(gate(config, project)), false);
+  const waits = log(config).filter(e => e.event === 'review-gate');
+  assert.ok(waits.every(e => e.decision === 'wait'), JSON.stringify(waits));
+  logEvents(config, ['stop:implementer']);
+  assert.ok(blocked(gate(config, project)), 'blocks once the implementer has finished');
+});
+
+test('review gate ignores T1 work, sessions with no implementer and other sessions', () => {
+  const { config, project } = gitRepo();
+  taskFolder(project, { tier: 'T1' });
+  logEvents(config, done(['implementer', 'test-runner']));
+  logEvents(config, done(['planner', 'implementer']), 'other');
+  codeChange(project);
+  assert.equal(blocked(gate(config, project)), false);
+  assert.equal(blocked(gate(config, project, { session_id: 'none' })), false);
+  const { config: c2, project: p2 } = gitRepo();
+  taskFolder(p2);
+  logEvents(c2, done(['test-runner']));
+  codeChange(p2);
+  assert.equal(blocked(gate(c2, p2)), false);
+});
+
+test('review gate: the planner alone also marks work as heavy', () => {
+  const { config, project } = gitRepo();
+  logEvents(config, done(['planner', 'implementer']));
+  codeChange(project);
+  assert.ok(blocked(gate(config, project)));
+});
+
+test('review gate gives up after 3 blocks per change, resets on a newer change, bypass and fail-open', () => {
+  const { config, project } = gitRepo();
+  taskFolder(project);
+  logEvents(config, done(['implementer']));
+  codeChange(project, -20);
+  for (let i = 0; i < 3; i++) assert.ok(blocked(gate(config, project)), `block ${i + 1}`);
+  assert.equal(blocked(gate(config, project)), false);
+  codeChange(project, -5);                                   // a newer change resets the count
+  assert.ok(blocked(gate(config, project)));
+  assert.equal(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config, GOAT_REVIEW_GATE: 'off' })), false);
+  const bad = run('review-gate.js', 'not json', { CLAUDE_CONFIG_DIR: config });
   assert.equal(bad.code, 0);
   assert.equal(blocked(bad), false);
 });

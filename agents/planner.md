@@ -1,6 +1,6 @@
 ---
 name: planner
-description: GOAT planner on Opus, for T2 heavy and T3 critical tasks only. Turns the goal into a numbered, file-level plan with tests and risks.
+description: GOAT planner on Opus, for big T2 tasks (goat-task size said Planner yes) and all T3 tasks. Turns the goal into a numbered, file-level plan with tests and risks.
 model: opus
 effort: medium
 tools: Read, Grep, Glob, Bash, Write

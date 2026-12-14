@@ -14,7 +14,7 @@ if [ -n "$cwd" ]; then cd "$cwd" 2>/dev/null || exit 0; fi
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$root" || exit 0
 [ -f .claude/test-command ] || exit 0
-git diff --quiet HEAD 2>/dev/null && [ -z "$(git ls-files --others --exclude-standard -- . ':!.claude')" ] && exit 0
+git diff --quiet HEAD 2>/dev/null && [ -z "$(git ls-files --others --exclude-standard -- . ':!.claude' ':!.goat')" ] && exit 0
 cmd=$(tr -d '\r' < .claude/test-command)
 out=$(bash -c "$cmd" 2>&1); rc=$?
 [ $rc -eq 0 ] && exit 0

@@ -1,5 +1,7 @@
 # Task: {{slug}}
-Created: {{date}}   Tier: <T1|T2|T3|R3>   Status: open
+Created: {{date}}   Status: open
+Tier: {{tier}}
+Planner: {{planner}}
 
 ## Goal
 {{goal}}
@@ -23,7 +25,7 @@ Created: {{date}}   Tier: <T1|T2|T3|R3>   Status: open
 <from .claude/test-command, or the command to use>
 
 ## Plan (planner)
-<T2/T3 only; the planner rewrites this section>
+<only when goat-task size said Planner: yes; the planner rewrites this section>
 
 ## Implementer
 <status, report path, diff path>

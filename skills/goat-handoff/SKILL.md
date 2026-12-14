@@ -7,14 +7,14 @@ description: GOAT handoff protocol. Use when starting a T1+ task or R3 research,
 Full context lives in files. A file costs tokens only when someone reads it, so detail goes on disk and the chat carries pointers.
 
 ## Task folder
-`node "{{GOAT_BIN_DIR}}/goat-task.js" new <slug> --goal "..."` creates:
+`node "{{GOAT_BIN_DIR}}/goat-task.js" new <slug> --goal "..." --tier T2` creates the folder below. For T2, then run `goat-task size <slug>` (add `--spec <file>`, `--files N`): it applies the v3 planner rule and writes `Planner: yes|no` into task.md.
 ```
-.claude/work/<slug>/
+.goat/work/<slug>/
   task.md        shared brief, read first by every agent, cap ~1,500 words
   reports/       one full report per agent run: implementer.md, reviewer.md, researcher-2.md ...
   logs/          test-<n>.log + test-<n>.json (from goat-task test), diff-<n>.patch (goat-task diff)
 ```
-It also adds `.claude/work/` to `.git/info/exclude`, so nothing here is committed.
+It also adds `.goat/work/` to `.git/info/exclude`, so nothing here is committed.
 The main session fills Goal, Acceptance criteria, Constraints and Do not touch before the first delegation, and passes the folder path in every delegation prompt.
 
 ## task.md rules
@@ -39,7 +39,7 @@ Status: DONE | PARTIAL | BLOCKED | PASS | FAIL | NOT RUN
 ## Short summary (what you return to the main session)
 ```
 STATUS: <status>
-REPORT: .claude/work/<slug>/reports/<file>.md
+REPORT: .goat/work/<slug>/reports/<file>.md
 SUMMARY: <at most 10 lines>
 UNSURE: <count> - <first item, or "none">
 ```

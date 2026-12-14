@@ -7,6 +7,13 @@ const path = require('path');
 const CONFIG_DIR = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const LOG_FILE = () => path.join(CONFIG_DIR(), 'routing-log.jsonl');
 const LOG_MAX_BYTES = 10 * 1024 * 1024;
+// v3: task folders live in <project>/.goat/work/<slug>/, outside .claude/.
+// Reason (hypothesis, not verified): Claude Code appears to guard writes under
+// .claude/ even with an allow rule; round 2 saw .claude/work writes denied.
+// bin/goat-task.js keeps its own copy of this constant (it runs without the
+// hooks folder); test/lint.test.js checks that the two agree.
+const WORK_REL = ['.goat', 'work'];
+const workDir = root => path.join(root, ...WORK_REL);
 
 // Built-in agent types that run on the parent's model unless a model is passed.
 // Explore is listed because without a user/project override it runs on Opus
@@ -118,12 +125,56 @@ function modelMatches(expected, served) {
   return served === expected;
 }
 
+// Every routing-log entry, oldest first. Partial lines are skipped.
+function readLog() {
+  let lines;
+  try { lines = fs.readFileSync(LOG_FILE(), 'utf8').split('\n'); } catch (e) { return []; }
+  const out = [];
+  for (const l of lines) {
+    if (!l.trim()) continue;
+    try { out.push(JSON.parse(l)); } catch (err) { /* partial line */ }
+  }
+  return out;
+}
+
+// Newest modification time (ms) of any code change in the working tree:
+// modified, added or untracked files reported by git status, except GOAT and
+// Claude files. Also counts HEAD's commit time when HEAD changed after
+// sinceMs, so a change that was committed still counts. Deleted files have no
+// mtime and are counted as "now" only if sinceMs is given. Returns 0 when
+// nothing changed or git is unavailable.
+function lastCodeChange(root, sinceMs) {
+  const { spawnSync } = require('child_process');
+  const git = args => spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const st = git(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (st.status !== 0) return 0;
+  let newest = 0;
+  const entries = st.stdout.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || e.length < 4) continue;
+    const code = e.slice(0, 2);
+    let file = e.slice(3);
+    if (code[0] === 'R' || code[0] === 'C') i++;            // -z puts the old name next
+    const top = file.split('/')[0];
+    if (top === '.goat' || top === '.claude') continue;
+    if (code.includes('D')) { if (sinceMs) newest = Math.max(newest, Date.now()); continue; }
+    try { newest = Math.max(newest, fs.statSync(path.join(root, file)).mtimeMs); } catch (err) { /* raced away */ }
+  }
+  const head = git(['log', '-1', '--format=%ct']);
+  if (head.status === 0 && head.stdout.trim()) {
+    const t = Number(head.stdout.trim()) * 1000;
+    if (sinceMs && t >= sinceMs) newest = Math.max(newest, t);
+  }
+  return newest;
+}
+
 function expandHome(p) {
   if (!p) return p;
   return p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p;
 }
 
 module.exports = {
-  CONFIG_DIR, LOG_FILE, BUILTIN_INHERITS, MODEL_ALIASES,
+  CONFIG_DIR, LOG_FILE, BUILTIN_INHERITS, MODEL_ALIASES, WORK_REL, workDir, readLog, lastCodeChange,
   readStdin, appendLog, frontmatter, resolveAgent, expectedModel, modelMatches, expandHome, projectRoot,
 };

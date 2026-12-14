@@ -111,3 +111,12 @@ test('agents named in the routing rules all exist', () => {
   const rules = read('rules/routing.md');
   for (const n of names) assert.ok(rules.includes(n), `routing rules never mention ${n}`);
 });
+
+test('hooks and goat-task agree on where task folders live (v3: .goat/work)', () => {
+  const lib = require(path.join(REPO, 'hooks', 'goat-lib.js'));
+  assert.deepEqual(lib.WORK_REL, ['.goat', 'work']);
+  assert.match(read('bin/goat-task.js'), /const WORK_REL = \['\.goat', 'work'\];/);
+  for (const f of ['skills/goat-handoff/SKILL.md', 'rules/routing.md', ...agents.map(a => `agents/${a}`)]) {
+    assert.ok(!read(f).includes('.claude/work'), `${f} still points at .claude/work`);
+  }
+});

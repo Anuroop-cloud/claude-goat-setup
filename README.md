@@ -1,4 +1,4 @@
-# claude-goat-setup: GOAT orchestrator v2
+# claude-goat-setup: GOAT orchestrator v3
 
 A global Claude Code setup that routes every task to the cheapest model that can do it well, hands work between agents without losing context, and checks which model really ran.
 
@@ -74,7 +74,7 @@ flowchart LR
     end
 
     R -->|Agent tool| Agents
-    Agents <-->|read and write| W[("Task folder<br/>.claude/work/slug/<br/>task.md, reports/, logs/")]
+    Agents <-->|read and write| W[("Task folder<br/>.goat/work/slug/<br/>task.md, reports/, logs/")]
     TR -->|runs| GT["goat-task test<br/>exit code, verbatim<br/>failures, full log"]
     GT --> W
 
@@ -146,7 +146,7 @@ A project can add its own triggers in its CLAUDE.md. [`templates/project-CLAUDE.
 | security-reviewer | opus | high | same | Auth, isolation, injection, secrets, data exposure | Same, on the riskiest code |
 | doc-writer | haiku | low | Read, Edit, Write | Docs with no behaviour change | Low-stakes text that a reviewer can catch |
 
-Agents that read code but must not change it (reviewers, test-runner, debugger, planner, researchers, synthesizer) carry an agent-scoped hook that denies any write outside `.claude/work/`. Read-mostly agents set `omitClaudeMd: true` so they don't pay for your CLAUDE.md on every turn; the router restates any project rule they need.
+Agents that read code but must not change it (reviewers, test-runner, debugger, planner, researchers, synthesizer) carry an agent-scoped hook that denies any write outside `.goat/work/`. Read-mostly agents set `omitClaudeMd: true` so they don't pay for your CLAUDE.md on every turn; the router restates any project rule they need.
 
 **On Haiku.** v1 used no Haiku workers, because Anthropic's numbers show Haiku subagents losing quality on coding and defect search. v2 keeps that rule for anything that writes code or judges it. Haiku only gets jobs where a wrong answer is caught mechanically: a search that finds nothing useful, a script's exit code, a fact with a cited source. If it costs quality in practice, changing `model: haiku` to `sonnet` in one agent file is the fix.
 
@@ -155,7 +155,7 @@ Agents that read code but must not change it (reviewers, test-runner, debugger, 
 Every T1+ task gets a folder, created by `goat-task new <slug>`:
 
 ```
-.claude/work/<slug>/
+.goat/work/<slug>/
   task.md     goal, acceptance criteria, constraints, do-not-touch, decisions,
               files read (with line ranges), plan, one section per agent
   reports/    one full report per agent run: planner.md, implementer.md, ...
@@ -278,7 +278,7 @@ Subagents have fixed overhead: each starts fresh and re-reads files. For small t
 | Built-in Explore runs on Opus | GOAT ships a user agent named exactly `Explore` that pins Haiku |
 | A summary hides a skipped step | Mandatory UNSURE line; the router reads the report when it's above zero; reports must have "Unsure or skipped" |
 | A model misreads test output | PASS/FAIL comes from the exit code in goat-task's JSON; failure lines are copied verbatim |
-| A reviewer edits code | The work-only hook denies writes outside `.claude/work/` |
+| A reviewer edits code | The work-only hook denies writes outside `.goat/work/` |
 | The router writes T1+ code itself | The edit gate denies main-session code edits beyond T0 |
 | The router skips the T2 review | The review gate blocks finishing until a reviewer has run |
 | Retry loops burn tokens | One retry per rung, two review loops at most, then stop and ask |
@@ -354,6 +354,21 @@ v2 claims no savings until they're measured. The planned test builds the same "A
 **Metric:** cost per accepted implementation. An implementation is accepted when it meets the 11-item checklist and handles the five failure scenarios (parser failure, duplicate upload, tenant leak, worker crash, bad file).
 
 For each run, record total cost (`/usage`), `goat-usage --session <id> --json` (tokens by model, Opus share, mismatches), wall time, the number of fix loops and the checklist score. One run each shows the wiring; it takes several runs each before a cost difference means anything.
+
+## What changed in v3
+
+v3 is a small set of fixes from the round 2 comparison (one Opus-alone build against one orchestrated build of the same task). Nothing here is measured yet; round 3 of the comparison is meant to measure it.
+
+| Change | Why (what round 2 showed) | Status |
+|---|---|---|
+| Planner only for big work: `goat-task size` says yes for T3, a spec of 1,200+ words, 12+ acceptance criteria or 6+ files touched | On the small task the planner cost about $0.49 and added little | Thresholds are guesses, set before round 3 |
+| Reviewer (Opus) mandatory on the final diff of every T2/T3 task, planner or not | The reviewer was the step that caught a real bug (corrupted DOCX crash) | Enforced by the Stop hook |
+| Review gate compares times: a reviewer report must be newer than the last code change and say `Verdict: PASS` (or task.md has an Escalations entry) | v2 counted launches, and a background implementer used up its blocks before the review ran | Covered by unit tests; not yet seen in a real session |
+| The gate lets a stop through, uncounted, while a GOAT agent it launched is still running | Same background-implementer problem | Relies on Claude Code waking the main session when a background agent ends (not verified here) |
+| Task folders moved from `.claude/work/` to `.goat/work/` | Writes under `.claude/work` were denied in round 2 even with an allow rule | Hypothesis: Claude Code guards `.claude/`. Unverified |
+| `goat-task new --tier T2` writes `Tier:` into task.md; the gate reads it | The gate needs to know a task is heavy without a planner | Unit tested |
+
+Unchanged: Sonnet router, Haiku test runner, the served-model log, the edit gate.
 
 ## What changed from v1
 

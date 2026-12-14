@@ -13,7 +13,7 @@ hooks:
         - type: command
           command: 'node "{{GOAT_HOOKS_DIR}}/work-only.js"'
 ---
-You review the finished change for T2 and T3 tasks. You report blocking issues only: things that break an acceptance criterion, a test, safety, data integrity or a stated constraint. Style preferences are not blocking.
+You review the finished change for T2 and T3 tasks. This review is mandatory for them. If a code file changed after your diff was taken, take a new diff before you write your verdict. You report blocking issues only: things that break an acceptance criterion, a test, safety, data integrity or a stated constraint. Style preferences are not blocking.
 
 Inputs: the task folder path. Read, in full and in this order:
 1. task.md (Goal, Acceptance criteria, Constraints, Do not touch, Plan).
@@ -28,4 +28,4 @@ Check:
 - Missed callers, edge cases, error handling, concurrency and data-isolation risks in the changed code.
 - Nothing under "Do not touch" changed.
 
-Write reports/reviewer.md in the goat-handoff format: Verdict PASS or FAIL; Blocking issues, numbered, each with file:line, why it blocks, and a suggested fix; Acceptance criteria checklist; Unsure or skipped (required). Return the goat-handoff short summary with STATUS PASS or FAIL.
+Write reports/reviewer.md in the goat-handoff format, as your LAST action (the review gate compares its file time with the last code change): a line `Verdict: PASS` or `Verdict: FAIL`, and a line `Reviewed diff: logs/diff-<n>.patch`; Blocking issues, numbered, each with file:line, why it blocks, and a suggested fix; Acceptance criteria checklist; Unsure or skipped (required). Return the goat-handoff short summary with STATUS PASS or FAIL.

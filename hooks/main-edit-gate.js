@@ -9,7 +9,7 @@
 // runs). This hook turns the T0 limit into a hard limit.
 //
 // Allowed without counting: subagent tool calls (input has agent_id or
-// agent_type), files under <project>/.claude/, files outside the project, and
+// agent_type), files under <project>/.claude/ and <project>/.goat/, files outside the project, and
 // non-code files (see DOC_EXT). Bash/PowerShell commands are checked only for
 // redirections, tee and Set-Content/Add-Content/Out-File into a code file
 // (best effort: a script that writes files itself is not caught).
@@ -54,7 +54,8 @@ function editLines(tool, ti) {
 function isCodeTarget(abs, root) {
   const rel = path.relative(root, abs);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return false;         // outside the project
-  if (rel.split(path.sep)[0] === '.claude') return false;                 // GOAT work files, settings
+  const top = rel.split(path.sep)[0];
+  if (top === '.claude' || top === '.goat') return false;                // settings, GOAT task folders
   return !DOC_EXT.has(path.extname(abs).toLowerCase());
 }
 

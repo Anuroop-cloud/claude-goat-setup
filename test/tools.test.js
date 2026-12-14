@@ -34,12 +34,12 @@ test('goat-task new creates the task folder from the template and hides it from 
   const p = project();
   const r = task(p, 'new', 'fix-login', '--goal', 'Users can log in again');
   assert.equal(r.code, 0, r.err);
-  const t = fs.readFileSync(path.join(p, '.claude', 'work', 'fix-login', 'task.md'), 'utf8');
+  const t = fs.readFileSync(path.join(p, '.goat', 'work', 'fix-login', 'task.md'), 'utf8');
   assert.match(t, /Users can log in again/);
   assert.match(t, /## Acceptance criteria/);
   assert.ok(!t.includes('{{'));
-  assert.ok(fs.existsSync(path.join(p, '.claude', 'work', 'fix-login', 'reports')));
-  assert.match(fs.readFileSync(path.join(p, '.git', 'info', 'exclude'), 'utf8'), /\.claude\/work\//);
+  assert.ok(fs.existsSync(path.join(p, '.goat', 'work', 'fix-login', 'reports')));
+  assert.match(fs.readFileSync(path.join(p, '.git', 'info', 'exclude'), 'utf8'), /\.goat\/work\//);
   assert.match(task(p, 'new', 'fix-login').out, /reusing/);
 });
 
@@ -61,12 +61,13 @@ test('goat-task test records exit code, verbatim failure lines and the full log'
   assert.ok(out.failure_lines.some(l => l.includes('AssertionError: expected 1')));
   const log = fs.readFileSync(path.join(p, out.log), 'utf8');
   assert.match(log, /ok 1 - adds/);
-  assert.ok(fs.existsSync(path.join(p, '.claude', 'work', 't1', 'logs', 'test-1.json')));
+  assert.ok(fs.existsSync(path.join(p, '.goat', 'work', 't1', 'logs', 'test-1.json')));
 });
 
 test('goat-task test: PASS on exit 0, NOT RUN on a missing command, reads .claude/test-command', () => {
   const p = project();
   task(p, 'new', 't2');
+  fs.mkdirSync(path.join(p, '.claude'), { recursive: true });       // v3: task folders no longer create .claude/
   fs.writeFileSync(path.join(p, '.claude', 'test-command'), 'echo all good');
   const pass = task(p, 'test', 't2');
   assert.equal(pass.code, 0);
@@ -85,13 +86,13 @@ test('goat-task check flags missing sections, placeholders and report gaps', () 
   assert.equal(bad.code, 1);
   assert.ok(JSON.parse(bad.out).problems.some(x => /goal/i.test(x)), bad.out);
 
-  const tf = path.join(p, '.claude', 'work', 't3', 'task.md');
+  const tf = path.join(p, '.goat', 'work', 't3', 'task.md');
   fs.writeFileSync(tf, fs.readFileSync(tf, 'utf8').replace(/## Goal\n[\s\S]*?\n## /, '## Goal\nShip it.\n\n## '));
-  fs.writeFileSync(path.join(p, '.claude', 'work', 't3', 'reports', 'implementer.md'), '# implementer\nStatus: DONE\n## What I did\nx\n');
+  fs.writeFileSync(path.join(p, '.goat', 'work', 't3', 'reports', 'implementer.md'), '# implementer\nStatus: DONE\n## What I did\nx\n');
   const r = task(p, 'check', 't3');
   const out = JSON.parse(r.out);
   assert.ok(out.problems.some(x => /Unsure or skipped/.test(x)), r.out);
-  fs.appendFileSync(path.join(p, '.claude', 'work', 't3', 'reports', 'implementer.md'), '## Unsure or skipped\nnothing\n');
+  fs.appendFileSync(path.join(p, '.goat', 'work', 't3', 'reports', 'implementer.md'), '## Unsure or skipped\nnothing\n');
   const ok = task(p, 'check', 't3');
   assert.equal(ok.code, 0, ok.out);
 });
@@ -107,7 +108,7 @@ test('goat-task diff saves the full patch including untracked files, excluding t
   const patch = fs.readFileSync(path.join(p, out.patch), 'utf8');
   assert.match(patch, /-one/);
   assert.match(patch, /\+brand new/);
-  assert.ok(!patch.includes('.claude/work'));
+  assert.ok(!patch.includes('.goat/work'));
 });
 
 // Transcript lines shaped like Claude Code's: one line per content block, the
@@ -156,4 +157,29 @@ test('goat-usage with an empty config dir reports nothing and exits 0', () => {
   const r = spawnSync(process.execPath, [USAGE, '--dir', tmp(), '--json'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(r.stdout).mismatches, 0);
+});
+
+test('goat-task new --tier writes the tier; size applies the v3 planner rule', () => {
+  const p = project();
+  assert.equal(task(p, 'new', 'small', '--goal', 'Fix the date parser', '--tier', 't2').code, 0);
+  const tf = path.join(p, '.goat', 'work', 'small', 'task.md');
+  assert.match(fs.readFileSync(tf, 'utf8'), /^Tier: T2$/m);
+  let r = task(p, 'size', 'small');
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).planner, false);
+  assert.match(fs.readFileSync(tf, 'utf8'), /^Planner: no \(small: /m);
+  r = task(p, 'size', 'small', '--files', '7');
+  assert.equal(JSON.parse(r.out).planner, true);
+  assert.match(fs.readFileSync(tf, 'utf8'), /^Planner: yes \(about 7 files touched/m);
+  assert.equal((fs.readFileSync(tf, 'utf8').match(/^Planner:/gm) || []).length, 1, 'size replaces the line, never adds a second');
+  const spec = path.join(p, 'SPEC.md');
+  fs.writeFileSync(spec, Array.from({ length: 1300 }, () => 'word').join(' '));
+  r = task(p, 'size', 'small', '--spec', spec);
+  assert.ok(JSON.parse(r.out).reasons.some(x => /1300 words/.test(x)), r.out);
+  const crit = path.join(p, 'CRIT.md');
+  fs.writeFileSync(crit, Array.from({ length: 12 }, (_, i) => `- [ ] rule ${i}`).join('\n'));
+  assert.equal(JSON.parse(task(p, 'size', 'small', '--spec', crit).out).planner, true);
+  task(p, 'new', 'crit', '--tier', 'T3');
+  assert.equal(JSON.parse(task(p, 'size', 'crit').out).planner, true);
+  assert.equal(task(p, 'size', 'missing').code, 2);
 });

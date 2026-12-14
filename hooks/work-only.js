@@ -1,6 +1,6 @@
 // GOAT agent-scoped PreToolUse hook for Write/Edit/NotebookEdit. Used in the
 // frontmatter of agents that must not touch the code (reviewers, test-runner,
-// researchers, synthesizer, planner): they may only write under .claude/work/.
+// researchers, synthesizer, planner): they may only write under .goat/work/ (v3; was .claude/work/).
 'use strict';
 const path = require('path');
 const lib = require('./goat-lib');
@@ -16,7 +16,7 @@ const lib = require('./goat-lib');
   if (!target) process.exit(0);
   const root = lib.projectRoot(j.cwd);
   const abs = path.resolve(j.cwd || root, target);
-  const work = path.join(root, '.claude', 'work') + path.sep;
+  const work = lib.workDir(root) + path.sep;
   if (abs.startsWith(work)) process.exit(0);
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
