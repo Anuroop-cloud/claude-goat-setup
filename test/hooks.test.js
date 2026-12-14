@@ -244,3 +244,55 @@ test('edit gate can be bypassed with GOAT_EDIT_GATE=off and fails open on bad in
   assert.equal(bad.code, 0);
   assert.equal(decision(bad), undefined);
 });
+
+// ---- review-gate.js: T2 review is binding ---------------------------------
+const stopInput = (project, extra = {}) => ({ session_id: 'rg1', cwd: project, hook_event_name: 'Stop', stop_hook_active: false, ...extra });
+function logLaunches(config, types, sid = 'rg1') {
+  const f = path.join(config, 'routing-log.jsonl');
+  fs.appendFileSync(f, types.map(t => JSON.stringify({ time: new Date().toISOString(), event: 'launch', session_id: sid, subagent_type: t, decision: 'allow' })).join('\n') + '\n');
+}
+const blocked = r => !!(r.json && r.json.decision === 'block');
+
+test('review gate blocks a T2 session that finishes without a reviewer', () => {
+  const { config, project } = setup();
+  logLaunches(config, ['planner', 'implementer', 'test-runner']);
+  const r = run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config });
+  assert.equal(r.code, 0, r.err);
+  assert.ok(blocked(r), r.out);
+  assert.match(r.json.reason, /reviewer/);
+});
+
+test('review gate allows a T2 session whose reviewer ran after the last implementer', () => {
+  const { config, project } = setup();
+  logLaunches(config, ['planner', 'implementer', 'test-runner', 'reviewer']);
+  assert.equal(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config })), false);
+});
+
+test('review gate blocks again when the implementer ran after the last review', () => {
+  const { config, project } = setup();
+  logLaunches(config, ['planner', 'implementer', 'reviewer', 'implementer']);
+  assert.ok(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config })));
+});
+
+test('review gate ignores T0/T1 sessions and other sessions', () => {
+  const { config, project } = setup();
+  logLaunches(config, ['implementer', 'test-runner']);           // T1: no planner
+  logLaunches(config, ['planner', 'implementer'], 'other');      // another session
+  assert.equal(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config })), false);
+  assert.equal(blocked(run('review-gate.js', stopInput(project, { session_id: 'none' }), { CLAUDE_CONFIG_DIR: config })), false);
+});
+
+test('review gate gives up after 2 blocks, honours the bypass and fails open', () => {
+  const { config, project } = setup();
+  logLaunches(config, ['planner', 'implementer']);
+  const env = { CLAUDE_CONFIG_DIR: config };
+  assert.ok(blocked(run('review-gate.js', stopInput(project), env)));
+  assert.ok(blocked(run('review-gate.js', stopInput(project), env)));
+  assert.equal(blocked(run('review-gate.js', stopInput(project), env)), false);
+  const { config: c2, project: p2 } = setup();
+  logLaunches(c2, ['planner', 'implementer']);
+  assert.equal(blocked(run('review-gate.js', stopInput(p2), { CLAUDE_CONFIG_DIR: c2, GOAT_REVIEW_GATE: 'off' })), false);
+  const bad = run('review-gate.js', 'not json', env);
+  assert.equal(bad.code, 0);
+  assert.equal(blocked(bad), false);
+});

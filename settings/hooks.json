@@ -53,6 +53,15 @@
             "timeout": 300
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"{{GOAT_HOOKS_DIR}}/review-gate.js\"",
+            "timeout": 15
+          }
+        ]
       }
     ]
   }

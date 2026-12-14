@@ -241,6 +241,7 @@ Issue [#43869](https://github.com/anthropics/claude-code/issues/43869) reports s
 |---|---|---|
 | `agent-guard.js` | PreToolUse on `Agent` | Logs every launch: agent type, requested model, model in the agent file, expected model, effort. **Denies** a launch that would inherit the parent model (built-in general-purpose or Plan, no agent type, or an agent file with no model) unless a model is passed. Bypass with `GOAT_GUARD=off`. Fails open on bad input. |
 | `main-edit-gate.js` | PreToolUse on `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`, `PowerShell` | Makes delegation binding. In the **main session** only, allows code edits up to T0 size (one file, 20 changed lines per session) and **denies** anything bigger, and shell redirects/`tee`/`Set-Content` into code files, with a message to launch the implementer or the T2 flow. Subagents, `.claude/` files, docs/config files and files outside the project are not counted. State in `<config>/goat-state/<session>.json`; decisions logged as `edit-gate`. Bypass with `GOAT_EDIT_GATE=off`. Fails open on bad input. Added because Claude Code's built-in guidance (spawn subagents only when the user asks) made routers skip delegation. |
+| `review-gate.js` | Stop | Makes the T2 review binding. If the session launched the planner and an implementer, it blocks finishing until a reviewer (or security-reviewer) was launched after the last implementer launch, with a message to run test-runner and reviewer. At most 2 blocks per session, then it lets go. Reads launches from the routing log. Bypass with `GOAT_REVIEW_GATE=off`. Fails open on bad input. |
 | `agent-served.js` | PostToolUse on `Agent` | Logs `resolvedModel` and `modelsUsed` from the tool result, and warns you in the session on a mismatch. |
 | `log-subagent.js` | SubagentStop | Logs the model read from the subagent's own transcript, for background subagents that PostToolUse doesn't see. |
 
@@ -279,6 +280,7 @@ Subagents have fixed overhead: each starts fresh and re-reads files. For small t
 | A model misreads test output | PASS/FAIL comes from the exit code in goat-task's JSON; failure lines are copied verbatim |
 | A reviewer edits code | The work-only hook denies writes outside `.claude/work/` |
 | The router writes T1+ code itself | The edit gate denies main-session code edits beyond T0 |
+| The router skips the T2 review | The review gate blocks finishing until a reviewer has run |
 | Retry loops burn tokens | One retry per rung, two review loops at most, then stop and ask |
 | The router moves on before a background subagent finishes | `CLAUDE_CODE_FORK_SUBAGENT=0`, so the router waits for results |
 | The guard itself breaks | It fails open, and `GOAT_GUARD=off` turns it off |
@@ -420,7 +422,7 @@ Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claud
 agents/               11 subagents (installed to ~/.claude/agents/)
 skills/goat-handoff/  handoff protocol and task template
 skills/goat-research/ R3 research procedure
-hooks/                agent-guard, agent-served, log-subagent, work-only, main-edit-gate, check.sh, goat-lib
+hooks/                agent-guard, agent-served, log-subagent, work-only, main-edit-gate, review-gate, check.sh, goat-lib
 bin/                  goat-task.js, goat-usage.js (installed to ~/.claude/goat/bin/)
 rules/routing.md      the CLAUDE.md routing block
 settings/             hook entries and env/model defaults
