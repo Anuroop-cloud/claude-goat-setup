@@ -1,132 +1,89 @@
-# claude-goat-setup: GOAT slim
+# claude-goat-setup: /wolf
 
-A small Claude Code setup that saves tokens without lowering quality: one session builds, tests and fixes; cheap Haiku helpers do only noisy, self-contained jobs; Opus reviews once, and only when the change is risky.
+`/wolf` is an on-demand Claude Code command. Without it, nothing changes: a plain session, Sonnet by default, no extra rules, hooks or CLAUDE.md text. Type `/wolf <task>` at the start of a task and, for that session only, this procedure loads:
 
-> **Status (15 Dec 2026):** slim is tested by 47 automated tests (CI on Linux, Windows and macOS). It has **not yet been run in a real Claude Code build**. Round 4 of [orchestrator-comparison](https://github.com/Anuroop-cloud/orchestrator-comparison) is the first real test. Any saving below is a design goal, not a result.
+1. **Search: Haiku.** `wolf-scout` finds code (read-only).
+2. **Build: Sonnet**, or Opus if you picked it for a hard task. The builder writes the tests first, then the code.
+3. **Test: Haiku.** `wolf-tests` runs the tests through `wolf-run` and returns the exit code and every failure **verbatim**, never summarized. The full log is saved in `.wolf/logs/`. The skill tells the builder never to run the suite itself.
+4. **Escalate: Opus.** If the builder fails the same tests twice, `wolf-fixer` (Opus) gets the verbatim failures and fixes them in the same session. (You can also type `/model opus` yourself.)
+5. **Review: Opus, always.** When the tests pass, one `wolf-reviewer` pass reads a review pack (your task text, the full diff since the task started, a fresh unfiltered test run). This is a fixed rule written in the skill, not the builder's judgment. If it finds blocking issues, the builder fixes them once, `wolf-tests` reruns, and then it commits.
+6. **Long session.** The builder writes `HANDOFF.md` (goal, status, files, changes, what failed and why with test output, test command, next step) and you run `/clear`.
 
-## Why slim replaced v2 and v3
+The model choices are real settings, not advice: each agent file sets `model:` in its frontmatter (`haiku`, `haiku`, `opus`, `opus`). The skill does not pin the builder, so it runs on whatever model your session uses.
 
-Round 3 built the same task twice: plain Opus cost $0.645 (279k tokens); GOAT v3 (Sonnet router, planner, implementer, Haiku tests, two Opus reviews) cost $1.579 (1.61M tokens), 2.45x more, for one extra fuzz case passed. Published work points the same way: multi-agent setups use many times more tokens than one agent, and coding splits into parallel parts less well than research does. So slim cuts what cost the most and keeps what caught bugs:
+## Round 4 results (measured, one run per setup)
 
-| Removed (cost, little gain) | Kept or added (cheap, catches bugs) |
-|---|---|
-| Sonnet router in front of every task | One main session, model chosen once per task |
-| Planner, implementer, debugger, doc-writer, researchers, synthesizer, security-reviewer | Spec-to-tests first: a test for every case the spec names |
-| Task folders, report files, the edit gate and the review gate | A test-output hook: full log on disk, failures shown verbatim, only passing noise cut |
-| Two review passes on every heavy task | One Opus review, only on risky changes, from a single review pack (spec + full diff + verbatim tests); a second only if the first found a blocker |
-| | HANDOFF.md with failures marked checked or guessed, then /clear |
+Task r4, graded by the same hidden tests, fuzz cases and spec checks. USD are API list prices computed from the session transcripts, not what a plan bills. **One run per setup is a small sample: it shows what happened on this task, not a general saving.** Raw files: [orchestrator-comparison](https://github.com/Anuroop-cloud/orchestrator-comparison), branch `round4-results`.
 
-## What it installs
+| Run | Setup | Hidden | Fuzz | Spec | Cost | Wall | Tokens |
+|---|---|---|---|---|---|---|---|
+| S2 | Sonnet alone | 91/91 | 5/5 | 40/40 | **$0.358** | 113 s | 277k |
+| S3 | Sonnet builds + forced Opus review | 91/91 | 5/5 | 40/40 | **$0.778** | 253 s | 577k |
+| A0 | Plain Opus | 91/91 | 5/5 | 40/40 | **$0.858** | 221 s | 444k |
+| S1 | Old "slim" setup on Opus | 91/91 | 5/5 | 40/40 | **$1.232** | 315 s | 521k |
+| A1 | Opus + separate review | 91/91 | 5/5 | 40/40 | **$2.069** | 527 s | 1.04M |
 
-| Part | What it does |
-|---|---|
-| `rules/routing.md` | The CLAUDE.md block (under 400 words): model choice, risk list, how to build, when to review, handoff |
-| `agents/explore.md` | Explore override pinned to Haiku, read-only search |
-| `agents/test-runner.md` | Haiku fallback for test output too long to read; copies failures verbatim, never diagnoses |
-| `agents/reviewer.md` | Opus high, read-only; reads one review pack, reports blocking issues with the spec sentence quoted |
-| `skills/goat-handoff` | HANDOFF.md template: goal, state, files, changes, failures (checked or guess), test command, next step |
-| `hooks/session-start.js` | SessionStart: logs the goat commit and a fingerprint of every installed file (stderr only, nothing added to Claude's context) |
-| `hooks/test-wrap.js` | PreToolUse on Bash: routes plain test commands (`pytest`, `python -m pytest`, `node --test`, `npm test`, or the exact `.claude/test-command`) through goat-run. Commands with pipes, quotes or `&&` are left alone. `GOAT_TEST_WRAP=off` turns it off. Fails open |
-| `hooks/agent-guard.js` | PreToolUse on Agent: logs launches; blocks ones that would run on the parent model (general-purpose, Plan, forks). `GOAT_GUARD=off` bypasses |
-| `hooks/agent-served.js`, `hooks/log-subagent.js` | Log the model that actually served each subagent and warn on a mismatch (issue #43869) |
-| `hooks/check.sh` | Stop: blocks stopping once while `.claude/test-command` fails in a dirty repo |
-| `bin/goat-run.js` | Test wrapper: saves `.goat/logs/test-N.log`, passes the exit code through, prints exit code, counts and log path first. Cuts long output only past 1,500 lines and says so |
-| `bin/goat-review-pack.js` | Writes `.goat/review/pack-N.md`: spec, full diff from the first commit (with new files), and a fresh, unfiltered test run |
-| `bin/goat-usage.js` | Tokens by model, main vs subagents, served-model mismatches |
-| `settings/` | Hook entries; spawn depth 1, no forks. **No main model is set** |
+Every setup passed every graded check on this task, so the table shows cost, not quality. Sonnet + forced Opus review (S3) cost 9% less than plain Opus here. Sonnet alone cost 42% of plain Opus. `/wolf` is built around S3's shape. **`/wolf` itself has not been measured**: it adds the Haiku test-runner and an escalation path that S3 did not use (in S2 the builder never called the test-runner, which is why this skill orders it to).
 
-## Install
+## Quick start
 
-Requirements: a recent Claude Code, `node` 18+, `git`. On Windows, Claude Code runs hooks with Git Bash.
+**Prerequisites:** [Claude Code](https://code.claude.com) (recent), `node` 18+, `git`. On Windows, Claude Code uses Git Bash, which the skill's shell steps need. Works on macOS, Linux and Windows.
 
-### Into one project (recommended for trying it)
+**1. Install** (writes four agents and one skill folder into `~/.claude`, or `$CLAUDE_CONFIG_DIR` if set; it does not touch CLAUDE.md, hooks or env):
 
+macOS / Linux:
 ```bash
-git clone -b goat-slim https://github.com/Anuroop-cloud/claude-goat-setup goat
-node goat/scripts/goat.js install --project /path/to/repo --test-command "python -m pytest -q"
+git clone https://github.com/Anuroop-cloud/claude-goat-setup wolf && cd wolf
+node scripts/wolf.js install --dry-run       # shows what would change, writes nothing
+node scripts/wolf.js install --backup-all    # backs up your agents, skills, hooks, CLAUDE.md, settings.json first
 ```
+Windows (PowerShell):
+```powershell
+git clone https://github.com/Anuroop-cloud/claude-goat-setup wolf; cd wolf
+node scripts\wolf.js install --dry-run
+node scripts\wolf.js install --backup-all
+```
+(`./install.sh` and `.\install.ps1` are wrappers for the same command.)
 
-This writes only `/path/to/repo/.claude/` and adds `.claude/`, `.goat/` and `HANDOFF.md` to that repo's `.git/info/exclude`. Your `~/.claude` is not touched. Installed files contain no absolute paths (hooks use `${CLAUDE_PROJECT_DIR}`), so the same goat commit gives byte-identical files in any folder on any OS.
+The installer never overwrites a file of yours silently. If you already have a file with the same name as one it ships (for example your own `agents/wolf-tests.md`), it stops, lists it and changes nothing; `--force` replaces it after copying it to `~/.claude/backup-wolf-<timestamp>/`. Every file it changes is copied there first.
 
-**Important:** Claude Code merges hooks from user and project settings, and loads your user agents, skills and CLAUDE.md too. To run a project with slim and nothing from `~/.claude`, start it with:
+**2. Use it.** Open Claude Code in a git repository, pick your model (Sonnet by default; `/model opus` for a hard task) and type the task after `/wolf`:
+```
+/wolf add a --json flag to the export command, with tests
+```
+`/wolf` appears in the `/` menu. It only runs when you type it; the model cannot start it. Without it, your session is unchanged. It commits to the current branch when done and never pushes.
 
+**3. Uninstall / restore.**
 ```bash
-CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false \
-  claude --setting-sources project,local --strict-mcp-config
+node scripts/wolf.js uninstall    # removes only the files /wolf installed
 ```
+To restore the previous state of any file, copy it back from `~/.claude/backup-wolf-<timestamp>/` (same relative path). Backups are never deleted by the installer.
 
-`--setting-sources project,local` leaves out the user source (`~/.claude` settings, hooks, agents, skills, CLAUDE.md). Managed policy and `~/.claude.json` still load.
+Options: `--set-model sonnet` sets your default model; `--remove-goat` first removes an older GOAT setup (v1 to slim) as recorded in its `.goat-install.json`, leaving any hook that is not GOAT's. `node scripts/wolf.js verify` checks the installed files against this repo.
 
-### Into ~/.claude (every project)
-
-```bash
-./install.sh --dry-run && ./install.sh        # or .\install.ps1
-```
-
-Upgrading over v2 or v3 removes their agents, the goat-research skill, goat-task, the edit and review gates and their `settings.json` entries, and the router `model` GOAT set (only if you haven't changed it since). Everything changed is backed up to `backup-goat-<timestamp>/`.
-
-## Verify it is really this version
-
-```bash
-node goat/scripts/goat.js manifest --test-command "python -m pytest -q"     # expected files, hashes, fingerprint
-node goat/scripts/goat.js verify --project /path/to/repo --test-command "python -m pytest -q"
-```
-
-`verify` exits 1 and lists every missing, different or extra file (for example a leftover `agents/planner.md`), and a goat commit in `.goat-install.json` that differs from the checkout. In a session, the SessionStart hook prints `GOAT slim commit <c> mode project fingerprint <fp> files <n>` and logs it to `.goat/routing-log.jsonl`. With `claude -p --output-format stream-json --include-hook-events`, the `system/init` event lists the loaded agents and skills, and the SessionStart hook event carries that line.
-
-## Uninstall
-
-`node scripts/goat.js uninstall --project /path/to/repo`, or `./uninstall.sh` for `~/.claude`. It removes only what it installed and you haven't edited (unless `--force`). Backups stay.
-
-## Known limitations
-
-- **Not yet run end to end.** Hooks are tested against sample inputs shaped like the documented payloads.
-- **The model rule is guidance.** The user or command line picks the model; the rule says which to pick.
-- **test-wrap only sees simple test commands.** Anything with shell syntax runs unwrapped, with the normal output.
-- **Only local Claude Code.**
-
-## Repo layout
+## What is in the repo
 
 ```
-agents/               Explore, test-runner, reviewer
-skills/goat-handoff/  HANDOFF.md protocol
-hooks/                session-start, test-wrap, agent-guard, agent-served, log-subagent, check.sh, goat-lib
-bin/                  goat-run, goat-review-pack, goat-usage
-rules/routing.md      the CLAUDE.md block
-settings/             hook entries and env defaults
-scripts/goat.js       install, uninstall, manifest, verify
-templates/            per-project CLAUDE.md example
-test/                 node:test suites (temp dirs only)
+skills/wolf/SKILL.md          the procedure (user-typed only: disable-model-invocation)
+skills/wolf/bin/wolf-run.js   test wrapper: full log on disk, exit code first, failures never shortened
+skills/wolf/bin/wolf-review-pack.js   spec + diff since .wolf/base + fresh test run, for the reviewer
+agents/wolf-scout.md          Haiku, read-only search
+agents/wolf-tests.md          Haiku, runs tests, copies failures verbatim
+agents/wolf-reviewer.md       Opus (high), read-only, blocking issues only
+agents/wolf-fixer.md          Opus, used only after two failed test runs
+scripts/wolf.js               install, uninstall, verify
+test/                         node:test suites, temp dirs only: node --test test/*.test.js
 ```
 
-Run the tests with `node --test test/*.test.js`. v2 and v3 are on `main` and `goat-v3`.
+## Known limits
 
-### Why these models
+- The four agent descriptions are visible in every session (a few lines in the subagent list), because Claude Code loads agents from `~/.claude/agents`. Their prompts only run if called.
+- A skill cannot change the session's model. "Switch to Opus" is done by delegating the fix to the Opus `wolf-fixer`, which starts with the failure output and not the builder's context.
+- The old slim hooks (served-model check, test-command rewrite, stop gate) were removed: they were always on. Nothing now verifies which model actually served a helper; check with `/agents` or the session transcript.
+- Only local Claude Code, only git repos.
 
-```mermaid
-xychart-beta
-    title "Cost per solved task, SWE-bench Pro subset (478 problems)"
-    x-axis ["Sonnet 5.5 high", "Opus 5.5 low", "Opus 5.5 medium"]
-    y-axis "USD per solved task" 0 --> 0.25
-    bar [0.11, 0.12, 0.22]
-```
+## History
 
-| Model | Effort | Solved | Cost | Run |
-|---|---|---|---|---|
-| Sonnet 5.5 | high | 87.6% | $0.11 per solved task | 478 problems |
-| Opus 5.5 | low | 87.4% | $0.12 per solved task | 478 problems |
-| Opus 5.5 | medium | 92.8% | $0.22 per solved task | 478 problems |
-| Opus 5.5 | high | 95.5% | $0.30 per solved task | 463 problems |
-| Fable 5.2 | high | 96.3% | $1.39 per solved task | 463 problems |
-
-On a defect-search task too big for one context window, Opus 5.5 with Sonnet 5.5 subagents scored like Opus alone (F1 0.831 vs 0.827) for 31% less cost. Haiku 5.5 subagents dropped F1 to 0.677. That is why slim keeps Haiku away from writing and judging code.
-
-Source: Anthropic, [Optimizing for cost and intelligence](https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence), as recorded for v1 in Dec 2026. Vendor benchmark, not this repo's measurements.
-
-## Credits
-
-Based on the "Model Routing Playbook" by @donimas. v1 added escalation and the test gate, v2 rule-based tiers and served-model checks, v3 task files and the review gate. Slim keeps the checks and drops the tiers.
-
-## License
+Round 3: plain Opus $0.645 vs GOAT v3 $1.579 (one task, one run each). v2 and v3 are on `main` history and `goat-v3`. "slim" (branch `goat-slim`) is replaced by `/wolf`. Based on the "Model Routing Playbook" by @donimas.
 
 MIT

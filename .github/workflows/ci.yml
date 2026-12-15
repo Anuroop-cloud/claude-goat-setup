@@ -17,30 +17,18 @@ jobs:
         with:
           node-version: 22
       - run: node --test test/*.test.js
-      - name: Dry-run install into a temp config dir
+      - name: Install into a temp config dir, verify, uninstall
         shell: bash
         run: |
           export CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude"
-          node scripts/goat.js install --dry-run
+          node scripts/wolf.js install --dry-run
           test ! -e "$CLAUDE_CONFIG_DIR"
-          node scripts/goat.js install
-          node scripts/goat.js install | grep -q "already up to date"
-          node scripts/goat.js uninstall
-      - name: Project install leaves ~/.claude alone and verifies
-        shell: bash
-        run: |
-          export CLAUDE_CONFIG_DIR="$RUNNER_TEMP/user-claude"
-          mkdir -p "$CLAUDE_CONFIG_DIR/agents" && echo "user planner" > "$CLAUDE_CONFIG_DIR/agents/planner.md"
-          before=$(find "$CLAUDE_CONFIG_DIR" -type f -exec sha256sum {} + | sort)
-          repo="$RUNNER_TEMP/repo" && mkdir -p "$repo" && git -C "$repo" init -q
-          node scripts/goat.js install --project "$repo" --test-command "python -m pytest -q"
-          node scripts/goat.js verify --project "$repo" --test-command "python -m pytest -q"
-          node scripts/goat.js manifest --test-command "python -m pytest -q" > "$RUNNER_TEMP/manifest.json"
-          after=$(find "$CLAUDE_CONFIG_DIR" -type f -exec sha256sum {} + | sort)
-          test "$before" = "$after"
-          echo "fingerprint on ${{ matrix.os }}: $(node -e 'console.log(require(process.argv[1]).fingerprint)' "$RUNNER_TEMP/manifest.json")"
+          node scripts/wolf.js install
+          node scripts/wolf.js install | grep -q "already up to date"
+          node scripts/wolf.js verify
+          node scripts/wolf.js uninstall
   shellcheck:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck install.sh uninstall.sh hooks/check.sh
+      - run: shellcheck install.sh uninstall.sh

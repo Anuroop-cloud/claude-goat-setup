@@ -1,4 +1,5 @@
-routing-log.jsonl
+.wolf/
+backup-wolf-*/
 backup-goat-*/
 agent-memory/
 .env*

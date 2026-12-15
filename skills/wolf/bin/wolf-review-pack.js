@@ -2,12 +2,12 @@
 // Builds the one file a reviewer reads: the spec, the full diff from the
 // starting commit, and the verbatim output of a fresh test run.
 //
-//   goat-review-pack --spec SPEC.md [--base <commit>] [-- <test command>]
+//   wolf-review-pack --spec SPEC.md [--base <commit>] -- <test command>
 //
-// --base defaults to the repository's first commit (the task's starting
-// point). The diff covers committed and uncommitted changes and new files,
-// except .goat/ and .claude/. The test command defaults to .claude/test-command.
-// Writes .goat/review/pack-<n>.md and prints its path.
+// --base defaults to the commit /wolf recorded in .wolf/base when the task
+// started, else HEAD. (Never the repo's first commit: in a real repo that is
+// the whole project.) The diff covers committed and uncommitted changes and new
+// files, except .wolf/ and .claude/. Writes .wolf/review/pack-<n>.md and prints its path.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -23,23 +23,26 @@ const root = rootR.status === 0 && rootR.stdout.trim() ? rootR.stdout.trim() : p
 
 const specArg = opt('--spec');
 if (!specArg || !fs.existsSync(path.resolve(specArg))) {
-  process.stderr.write('usage: goat-review-pack --spec <file> [--base <commit>] [-- <test command>]\n');
+  process.stderr.write('usage: wolf-review-pack --spec <file> [--base <commit>] -- <test command>\n');
   process.exit(2);
 }
 const spec = fs.readFileSync(path.resolve(specArg), 'utf8');
 let base = opt('--base');
-if (!base) base = git(['rev-list', '--max-parents=0', 'HEAD']).stdout.trim().split('\n').pop();
-const EXCL = [':(exclude).goat', ':(exclude).claude'];
+if (!base) {
+  try { base = fs.readFileSync(path.join(root, '.wolf', 'base'), 'utf8').trim(); } catch (e) { base = ''; }
+  if (!/^[0-9a-f]{7,40}$/i.test(base)) base = git(['rev-parse', '--verify', '-q', 'HEAD']).status === 0 ? 'HEAD' : '4b825dc642cb6eb9a060e54bf8d69288fbee4904'; // no commits yet: the empty tree
+}
+const EXCL = [':(exclude).wolf', ':(exclude).claude'];
 let diff = git(['diff', base, '--', '.', ...EXCL]).stdout;
 const untracked = git(['ls-files', '--others', '--exclude-standard', '--', '.', ...EXCL]).stdout.split('\n').filter(Boolean);
 for (const f of untracked) diff += git(['diff', '--no-index', '--', '/dev/null', f]).stdout;
 const stat = git(['diff', '--stat', base, '--', '.', ...EXCL]).stdout.trim();
 
-const runner = path.join(__dirname, 'goat-run.js');
+const runner = path.join(__dirname, 'wolf-run.js');
 const testArgs = dd >= 0 ? ['--', ...args.slice(dd + 1)] : [];
 const t = spawnSync(process.execPath, [runner, '--full', ...testArgs], { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
 
-const dir = path.join(root, '.goat', 'review');
+const dir = path.join(root, '.wolf', 'review');
 fs.mkdirSync(dir, { recursive: true });
 let n = 1;
 for (const f of fs.readdirSync(dir)) { const m = /^pack-(\d+)\.md$/.exec(f); if (m) n = Math.max(n, Number(m[1]) + 1); }

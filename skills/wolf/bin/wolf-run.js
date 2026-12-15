@@ -1,12 +1,11 @@
 #!/usr/bin/env node
-// GOAT test runner wrapper. The test-wrap hook routes plain test commands
-// through it; you can also run it yourself.
+// /wolf test runner. The wolf-tests agent runs every test command through it.
 //
-//   goat-run [--full] [--max-lines N] [-- <command>]
+//   wolf-run [--full] [--max-lines N] -- <command>
 //
-// With no command it runs .claude/test-command. It always:
+// It always:
 //   - keeps the FULL output (stdout and stderr interleaved) in
-//     .goat/logs/test-<n>.log and a summary in .goat/logs/test-<n>.json;
+//     .wolf/logs/test-<n>.log and a summary in .wolf/logs/test-<n>.json;
 //   - exits with the test command's own exit code;
 //   - prints the exit code, the counts line and the log path first, then the
 //     output with only passing-test noise removed (pytest progress dots,
@@ -34,11 +33,9 @@ function root() {
 }
 function testCommand() {
   if (dd >= 0 && args.length > dd + 1) return args.slice(dd + 1).join(' ');
-  const f = path.join(root(), '.claude', 'test-command');
-  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').replace(/\r/g, '').trim() : null;
+  return null;
 }
-// Same shell rule as the Stop gate (hooks/check.sh): bash, which Claude Code
-// on Windows needs anyway (Git Bash); else the system shell.
+// bash, which Claude Code on Windows needs anyway (Git Bash); else the system shell.
 function shell() {
   if (process.platform !== 'win32') return 'bash';
   return spawnSync('bash', ['-c', 'exit 0'], { stdio: 'ignore' }).status === 0 ? 'bash' : null;
@@ -66,9 +63,9 @@ const COUNTS = [
 
 const command = testCommand();
 const r0 = root();
-const logs = path.join(r0, '.goat', 'logs');
+const logs = path.join(r0, '.wolf', 'logs');
 if (!command) {
-  console.log('[goat-run] NOT RUN: no test command (pass one after -- or create .claude/test-command)');
+  console.log('[wolf-run] NOT RUN: no test command (pass one after --)');
   process.exit(2);
 }
 fs.mkdirSync(logs, { recursive: true });
@@ -81,7 +78,7 @@ const sh = shell();
 const child = sh === 'bash'
   ? spawn('bash', ['-c', command], { cwd: process.cwd(), stdio: ['ignore', fd, fd] })
   : spawn(command, { shell: true, cwd: process.cwd(), stdio: ['ignore', fd, fd] });
-child.on('error', err => { fs.writeSync(fd, `\n[goat-run] could not start: ${err.message}\n`); });
+child.on('error', err => { fs.writeSync(fd, `\n[wolf-run] could not start: ${err.message}\n`); });
 child.on('close', (code, signal) => {
   fs.closeSync(fd);
   const text = fs.readFileSync(logPath, 'utf8');
@@ -94,7 +91,7 @@ child.on('close', (code, signal) => {
   let sizeCut = 0;
   if (!FULL && shown.length > MAX_LINES) {
     sizeCut = shown.length - HEAD_KEEP - TAIL_KEEP;
-    shown = [...shown.slice(0, HEAD_KEEP), `[goat-run] ... ${sizeCut} lines cut here because the output is long; read ${rel} for them ...`, ...shown.slice(-TAIL_KEEP)];
+    shown = [...shown.slice(0, HEAD_KEEP), `[wolf-run] ... ${sizeCut} lines cut here because the output is long; read ${rel} for them ...`, ...shown.slice(-TAIL_KEEP)];
   }
   const summary = {
     command, exit_code: exit, status, signal: signal || null, duration_ms: Date.now() - started,
@@ -102,9 +99,9 @@ child.on('close', (code, signal) => {
   };
   fs.writeFileSync(path.join(logs, `test-${n}.json`), JSON.stringify(summary, null, 2) + '\n');
   const out = [
-    `[goat-run] ${status}: exit code ${exit}${signal ? ` (killed by ${signal})` : ''}; command: ${command}`,
-    `[goat-run] counts: ${counts.length ? counts.join(' | ') : 'none found in the output'}`,
-    `[goat-run] full log: ${rel} (${lines.length} lines); ${FULL ? 'showing all of it' : sizeCut ? `cut ${noiseCut} passing-test lines and ${sizeCut} lines of long output, so some failure text may be missing below: read the full log` : `cut ${noiseCut} passing-test lines; nothing else was cut`}`,
+    `[wolf-run] ${status}: exit code ${exit}${signal ? ` (killed by ${signal})` : ''}; command: ${command}`,
+    `[wolf-run] counts: ${counts.length ? counts.join(' | ') : 'none found in the output'}`,
+    `[wolf-run] full log: ${rel} (${lines.length} lines); ${FULL ? 'showing all of it' : sizeCut ? `cut ${noiseCut} passing-test lines and ${sizeCut} lines of long output, so some failure text may be missing below: read the full log` : `cut ${noiseCut} passing-test lines; nothing else was cut`}`,
     '',
     ...shown,
   ];
