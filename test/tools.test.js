@@ -1,5 +1,6 @@
-// Tests for bin/goat-task.js (handoff folder + test runner) and
-// bin/goat-usage.js (served-model and token report) on sample data.
+// Tests for bin/wolf-run.js (test output that keeps every failure),
+// skills/wolf/bin/wolf-review-pack.js (the one file the reviewer reads) and
+
 'use strict';
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -9,151 +10,129 @@ const os = require('os');
 const path = require('path');
 
 const REPO = path.resolve(__dirname, '..');
-const TASK = path.join(REPO, 'bin', 'goat-task.js');
-const USAGE = path.join(REPO, 'bin', 'goat-usage.js');
+const RUN = path.join(REPO, 'skills', 'wolf', 'bin', 'wolf-run.js');
+const PACK = path.join(REPO, 'skills', 'wolf', 'bin', 'wolf-review-pack.js');
 const dirs = [];
 after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
-function tmp() { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'goat-tool-')); dirs.push(d); return d; }
+function tmp() { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'wolf-tool-')); dirs.push(d); return d; }
 function project() {
   const d = tmp();
   const git = (...a) => spawnSync('git', a, { cwd: d, encoding: 'utf8' });
   git('init', '-q');
   git('config', 'user.email', 't@example.com');
   git('config', 'user.name', 't');
+  git('config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(d, 'a.txt'), 'one\n');
   git('add', '.');
   git('commit', '-qm', 'init');
   return d;
 }
-const task = (cwd, ...a) => {
-  const r = spawnSync(process.execPath, [TASK, ...a], { cwd, encoding: 'utf8' });
+const node = (script, cwd, ...a) => {
+  const r = spawnSync(process.execPath, [script, ...a], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
+// A fake pytest run: passing progress lines, then one failure with its traceback.
+const FAKE = 'f.js';
+const fakeTest = (dir, { passLines = 3, failLines = 4, exit = 1 } = {}) => {
+  const out = [];
+  for (let i = 0; i < passLines; i++) out.push('tests/test_a.py ' + '.'.repeat(20) + ` [${i}%]`);
+  out.push('tests/test_b.py ..F. [99%]');
+  out.push('=================================== FAILURES ===================================');
+  for (let i = 0; i < failLines; i++) out.push(`E   failure detail line ${i}`);
+  out.push(exit ? '1 failed, 63 passed in 0.12s' : '64 passed in 0.10s');
+  fs.writeFileSync(path.join(dir, FAKE), `process.stdout.write(${JSON.stringify(out.join('\n') + '\n')}); process.exit(${exit});`);
+  return `node ${FAKE}`;
+};
 
-test('goat-task new creates the task folder from the template and hides it from git', () => {
-  const p = project();
-  const r = task(p, 'new', 'fix-login', '--goal', 'Users can log in again');
-  assert.equal(r.code, 0, r.err);
-  const t = fs.readFileSync(path.join(p, '.claude', 'work', 'fix-login', 'task.md'), 'utf8');
-  assert.match(t, /Users can log in again/);
-  assert.match(t, /## Acceptance criteria/);
-  assert.ok(!t.includes('{{'));
-  assert.ok(fs.existsSync(path.join(p, '.claude', 'work', 'fix-login', 'reports')));
-  assert.match(fs.readFileSync(path.join(p, '.git', 'info', 'exclude'), 'utf8'), /\.claude\/work\//);
-  assert.match(task(p, 'new', 'fix-login').out, /reusing/);
+test('wolf-run keeps every failure line, drops only passing noise, saves the full log and passes the exit code', () => {
+  const d = project();
+  const cmd = fakeTest(d, { passLines: 50 });
+  const r = node(RUN, d, '--', cmd);
+  assert.equal(r.code, 1);
+  const lines = r.out.split('\n');
+  assert.equal(lines[0], `[wolf-run] FAIL: exit code 1; command: ${cmd}`);
+  assert.equal(lines[1], '[wolf-run] counts: 1 failed, 63 passed in 0.12s');
+  assert.match(lines[2], /^\[wolf-run\] full log: \.wolf\/logs\/test-1\.log \(57 lines\); cut 50 passing-test lines; nothing else was cut$/);
+  for (let i = 0; i < 4; i++) assert.ok(lines.includes(`E   failure detail line ${i}`));
+  assert.ok(lines.includes('tests/test_b.py ..F. [99%]'), 'a progress line with a failure is kept');
+  assert.ok(!r.out.includes('tests/test_a.py ....'), 'pure passing lines are dropped');
+  const log = fs.readFileSync(path.join(d, '.wolf', 'logs', 'test-1.log'), 'utf8');
+  assert.equal(log.split('\n').filter(l => l.startsWith('tests/test_a.py')).length, 50, 'the log keeps everything');
+  const sum = JSON.parse(fs.readFileSync(path.join(d, '.wolf', 'logs', 'test-1.json'), 'utf8'));
+  assert.equal(sum.exit_code, 1);
+  assert.equal(sum.status, 'FAIL');
+  assert.equal(sum.noise_lines_cut, 50);
+  const second = node(RUN, d, '--', cmd);
+  assert.match(second.out, /test-2\.log/);
 });
 
-test('goat-task rejects slugs with path parts', () => {
-  const p = project();
-  for (const bad of ['../x', 'a/b', 'UP', '']) assert.notEqual(task(p, 'new', bad).code, 0, bad);
+test('wolf-run says plainly when long output is cut, and --full prints everything', () => {
+  const d = project();
+  const cmd = fakeTest(d, { failLines: 2000 });
+  const r = node(RUN, d, '--max-lines', '300', '--', cmd);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /lines of long output, so some failure text may be missing below: read the full log/);
+  assert.match(r.out, /\[wolf-run\] \.\.\. \d+ lines cut here because the output is long; read \.wolf\/logs\/test-1\.log for them \.\.\./);
+  assert.ok(r.out.includes('E   failure detail line 1999'), 'the end of the output is kept');
+  const full = node(RUN, d, '--full', '--', cmd);
+  for (let i = 0; i < 2000; i += 199) assert.ok(full.out.includes(`E   failure detail line ${i}\n`), `line ${i}`);
+  assert.match(full.out, /showing all of it/);
 });
 
-test('goat-task test records exit code, verbatim failure lines and the full log', () => {
-  const p = project();
-  task(p, 'new', 't1');
-  const cmd = 'echo "ok 1 - adds"; echo "not ok 2 - divides by zero"; echo "AssertionError: expected 1"; exit 3';
-  const r = task(p, 'test', 't1', '--', cmd);
-  assert.equal(r.code, 3, 'goat-task must exit with the test command\'s own code');
-  const out = JSON.parse(r.out);
-  assert.equal(out.status, 'FAIL');
-  assert.equal(out.exit_code, 3);
-  assert.ok(out.failure_lines.some(l => l === '2: not ok 2 - divides by zero'), out.failure_lines.join('\n'));
-  assert.ok(out.failure_lines.some(l => l.includes('AssertionError: expected 1')));
-  const log = fs.readFileSync(path.join(p, out.log), 'utf8');
-  assert.match(log, /ok 1 - adds/);
-  assert.ok(fs.existsSync(path.join(p, '.claude', 'work', 't1', 'logs', 'test-1.json')));
-});
-
-test('goat-task test: PASS on exit 0, NOT RUN on a missing command, reads .claude/test-command', () => {
-  const p = project();
-  task(p, 'new', 't2');
-  fs.writeFileSync(path.join(p, '.claude', 'test-command'), 'echo all good');
-  const pass = task(p, 'test', 't2');
+test('wolf-run: PASS on exit 0, NOT RUN on a missing command or none at all', () => {
+  const d = project();
+  const pass = node(RUN, d, '--', fakeTest(d, { exit: 0 }));
   assert.equal(pass.code, 0);
-  assert.equal(JSON.parse(pass.out).status, 'PASS');
-  assert.equal(JSON.parse(pass.out).command, 'echo all good');
-  if (process.platform !== 'win32') {
-    const missing = task(p, 'test', 't2', '--', 'definitely-not-a-command-xyz');
-    assert.equal(JSON.parse(missing.out).status, 'NOT RUN');
-  }
+  assert.match(pass.out, /^\[wolf-run\] PASS: exit code 0/);
+  const missing = node(RUN, d, '--', 'no-such-command-wolf-xyz');
+  assert.equal(missing.code, 127);
+  assert.match(missing.out, /^\[wolf-run\] NOT RUN: exit code 127/);
+  const none = node(RUN, d);
+  assert.equal(none.code, 2);
+  assert.match(none.out, /NOT RUN: no test command/);
 });
 
-test('goat-task check flags missing sections, placeholders and report gaps', () => {
-  const p = project();
-  task(p, 'new', 't3');
-  const bad = task(p, 'check', 't3');
-  assert.equal(bad.code, 1);
-  assert.ok(JSON.parse(bad.out).problems.some(x => /goal/i.test(x)), bad.out);
-
-  const tf = path.join(p, '.claude', 'work', 't3', 'task.md');
-  fs.writeFileSync(tf, fs.readFileSync(tf, 'utf8').replace(/## Goal\n[\s\S]*?\n## /, '## Goal\nShip it.\n\n## '));
-  fs.writeFileSync(path.join(p, '.claude', 'work', 't3', 'reports', 'implementer.md'), '# implementer\nStatus: DONE\n## What I did\nx\n');
-  const r = task(p, 'check', 't3');
-  const out = JSON.parse(r.out);
-  assert.ok(out.problems.some(x => /Unsure or skipped/.test(x)), r.out);
-  fs.appendFileSync(path.join(p, '.claude', 'work', 't3', 'reports', 'implementer.md'), '## Unsure or skipped\nnothing\n');
-  const ok = task(p, 'check', 't3');
-  assert.equal(ok.code, 0, ok.out);
-});
-
-test('goat-task diff saves the full patch including untracked files, excluding the work folder', () => {
-  const p = project();
-  task(p, 'new', 't4');
-  fs.writeFileSync(path.join(p, 'a.txt'), 'two\n');
-  fs.writeFileSync(path.join(p, 'new.txt'), 'brand new\n');
-  const r = task(p, 'diff', 't4');
+test('wolf-review-pack holds the spec, the whole diff with new files, and the verbatim test run', () => {
+  const d = project();
+  fs.writeFileSync(path.join(d, 'SPEC.md'), '# Spec\nRule one: never ```break``` fences.\n');
+  fs.writeFileSync(path.join(d, 'a.txt'), 'one\ntwo\n');
+  fs.mkdirSync(path.join(d, 'src'));
+  fs.writeFileSync(path.join(d, 'src', 'new.py'), 'print("new")\n');
+  fs.mkdirSync(path.join(d, '.wolf', 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(d, '.wolf', 'logs', 'old.log'), 'must not be in the diff\n');
+  fs.mkdirSync(path.join(d, '.claude'));
+  fs.writeFileSync(path.join(d, '.claude', 'x.md'), 'must not be in the diff\n');
+  const cmd = fakeTest(d);
+  const r = node(PACK, d, '--spec', 'SPEC.md', '--', cmd);
   assert.equal(r.code, 0, r.err);
-  const out = JSON.parse(r.out);
-  const patch = fs.readFileSync(path.join(p, out.patch), 'utf8');
-  assert.match(patch, /-one/);
-  assert.match(patch, /\+brand new/);
-  assert.ok(!patch.includes('.claude/work'));
+  assert.equal(r.out.trim(), '.wolf/review/pack-1.md');
+  const pack = fs.readFileSync(path.join(d, '.wolf', 'review', 'pack-1.md'), 'utf8');
+  assert.ok(pack.includes('Rule one: never ```break``` fences.'));
+  assert.ok(pack.includes('````'), 'the fence is longer than any backtick run inside');
+  assert.match(pack, /\+two/);
+  assert.match(pack, /\+print\("new"\)/);
+  assert.match(pack, /Untracked files included: .*src\/new\.py/);
+  assert.ok(!pack.includes('must not be in the diff'));
+  assert.match(pack, /## Test run, verbatim \(exit code 1\)/);
+  for (let i = 0; i < 4; i++) assert.ok(pack.includes(`E   failure detail line ${i}`));
+  assert.ok(pack.includes('tests/test_a.py ....'), 'the review pack shows the full, unfiltered run');
+  assert.equal(node(PACK, d).code, 2, 'no spec is a usage error');
 });
 
-// Transcript lines shaped like Claude Code's: one line per content block, the
-// same usage repeated on each, so usage must be counted once per message id.
-function line(id, model, usage, extra = {}) {
-  return JSON.stringify({ type: 'assistant', timestamp: '2026-12-13T08:00:00Z', message: { id, model, usage }, ...extra });
-}
-test('goat-usage dedupes by message id, splits main vs subagents and flags mismatches', () => {
-  const dir = tmp();
-  const proj = path.join(dir, 'projects', '-home-me-app');
-  fs.mkdirSync(path.join(proj, 's1', 'subagents'), { recursive: true });
-  const u = { input_tokens: 100, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
-  fs.writeFileSync(path.join(proj, 's1.jsonl'), [
-    line('m1', 'claude-sonnet-5-5', u), line('m1', 'claude-sonnet-5-5', u), // same message, two blocks
-    JSON.stringify({ type: 'assistant', message: { id: 'syn', model: '<synthetic>', usage: u } }),
-  ].join('\n'));
-  fs.writeFileSync(path.join(proj, 's1', 'subagents', 'agent-a1.jsonl'), line('m2', 'claude-opus-5-5', u));
-  fs.writeFileSync(path.join(proj, 's1', 'subagents', 'agent-a2.jsonl'), line('m3', 'claude-haiku-5-5', u));
-  fs.writeFileSync(path.join(dir, 'routing-log.jsonl'), [
-    { event: 'launch', tool_use_id: 't1', subagent_type: 'Explore', expected_model: 'haiku', effort: 'low' },
-    { event: 'served', tool_use_id: 't1', agent_id: 'a1', subagent_type: 'Explore', expected_model: 'haiku' },
-    { event: 'launch', tool_use_id: 't2', subagent_type: 'test-runner', expected_model: 'haiku' },
-    { event: 'served', tool_use_id: 't2', agent_id: 'a2', subagent_type: 'test-runner', expected_model: 'haiku' },
-  ].map(e => JSON.stringify(e)).join('\n') + '\n');
-
-  const r = spawnSync(process.execPath, [USAGE, '--dir', dir, '--json'], { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  const out = JSON.parse(r.stdout);
-  assert.equal(out.by_model['claude-sonnet-5-5'].total, 110, 'duplicate content-block lines must be counted once');
-  assert.ok(!out.by_model['<synthetic>']);
-  assert.equal(out.main.total, 110);
-  assert.equal(out.subagents.total, 220);
-  assert.equal(Math.round(out.opus_share * 1000), 333);
-  const a1 = out.runs.find(x => x.agent_id === 'a1');
-  assert.equal(a1.agent_type, 'Explore');
-  assert.equal(a1.expected, 'haiku');
-  assert.equal(a1.mismatch, true);
-  assert.equal(out.runs.find(x => x.agent_id === 'a2').mismatch, false);
-  assert.equal(out.mismatches, 1);
-
-  const text = spawnSync(process.execPath, [USAGE, '--dir', dir], { encoding: 'utf8' });
-  assert.match(text.stdout, /MISMATCH/);
-});
-
-test('goat-usage with an empty config dir reports nothing and exits 0', () => {
-  const r = spawnSync(process.execPath, [USAGE, '--dir', tmp(), '--json'], { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout).mismatches, 0);
+test('wolf-review-pack diffs from the commit /wolf recorded, not from the repo\'s first commit', () => {
+  const d = project();
+  const git = (...a) => spawnSync('git', a, { cwd: d, encoding: 'utf8' });
+  fs.writeFileSync(path.join(d, 'old.txt'), 'history before the task\n');
+  git('add', '.'); git('commit', '-qm', 'earlier work');
+  fs.mkdirSync(path.join(d, '.wolf'));
+  fs.writeFileSync(path.join(d, '.wolf', 'base'), git('rev-parse', 'HEAD').stdout.trim() + '\n');
+  fs.writeFileSync(path.join(d, 'SPEC.md'), 'spec\n');
+  fs.writeFileSync(path.join(d, 'task.txt'), 'the task change\n');
+  git('add', 'task.txt'); git('commit', '-qm', 'task');
+  const r = node(PACK, d, '--spec', 'SPEC.md', '--', fakeTest(d, { exit: 0 }));
+  assert.equal(r.code, 0, r.err);
+  const pack = fs.readFileSync(path.join(d, '.wolf', 'review', 'pack-1.md'), 'utf8');
+  assert.match(pack, /\+the task change/);
+  assert.ok(!pack.includes('history before the task'), 'earlier history is not in the diff');
+  assert.ok(!pack.includes('+one'), 'the first commit is not in the diff');
 });
