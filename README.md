@@ -29,7 +29,14 @@ Every setup passed every graded check on this task, so the table shows cost, not
 
 **Prerequisites:** [Claude Code](https://code.claude.com) (recent), `node` 18+, `git`. On Windows, Claude Code uses Git Bash, which the skill's shell steps need. Works on macOS, Linux and Windows.
 
-**1. Install** (writes four agents and one skill folder into `~/.claude`, or `$CLAUDE_CONFIG_DIR` if set; it does not touch CLAUDE.md, hooks or env):
+**1. Install as a plugin (recommended: one command, updates through Claude Code).** In Claude Code:
+```
+/plugin marketplace add Anuroop-cloud/claude-goat-setup
+/plugin install wolf@wolf
+```
+(or in a shell: `claude plugin marketplace add Anuroop-cloud/claude-goat-setup` then `claude plugin install wolf@wolf`). Update later with `/plugin marketplace update wolf`. Run it as **`/wolf:wolf <task>`**: plugin skills are prefixed with the plugin name, and the four agents appear as `wolf:wolf-scout`, `wolf:wolf-tests`, `wolf:wolf-reviewer`, `wolf:wolf-fixer`. To remove it: `/plugin uninstall wolf@wolf`. Don't use the plugin and the copy-installer below at the same time: you would get two copies.
+
+**Alternative: copy installer.** (Installs as plain `/wolf`.) Writes four agents and one skill folder into `~/.claude`, or `$CLAUDE_CONFIG_DIR` if set; it does not touch CLAUDE.md, hooks or env.
 
 macOS / Linux:
 ```bash
@@ -64,6 +71,7 @@ Options: `--set-model sonnet` sets your default model; `--remove-goat` first rem
 ## What is in the repo
 
 ```
+.claude-plugin/            plugin.json + marketplace.json (the plugin)
 skills/wolf/SKILL.md          the procedure (user-typed only: disable-model-invocation)
 skills/wolf/bin/wolf-run.js   test wrapper: full log on disk, exit code first, failures never shortened
 skills/wolf/bin/wolf-review-pack.js   spec + diff since .wolf/base + fresh test run, for the reviewer

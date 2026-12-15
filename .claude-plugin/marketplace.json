@@ -1,0 +1,13 @@
+{
+  "name": "wolf",
+  "description": "The /wolf skill and its four helper agents",
+  "owner": { "name": "Anuroop-cloud", "url": "https://github.com/Anuroop-cloud" },
+  "plugins": [
+    {
+      "name": "wolf",
+      "source": "./",
+      "description": "/wolf <task>: Haiku scout and test runner, Sonnet or Opus builder, Opus fixer on two failures, one binding Opus review. Type-to-run only.",
+      "version": "1.0.0"
+    }
+  ]
+}
