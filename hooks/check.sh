@@ -16,12 +16,15 @@ cd "$root" || exit 0
 [ -f .claude/test-command ] || exit 0
 git diff --quiet HEAD 2>/dev/null && [ -z "$(git ls-files --others --exclude-standard -- . ':!.claude' ':!.goat')" ] && exit 0
 cmd=$(tr -d '\r' < .claude/test-command)
-out=$(bash -c "$cmd" 2>&1); rc=$?
+# goat-run saves the full output under .goat/logs/ and prints the failures
+# verbatim with the log path, so nothing is lost to the 200-line tail below.
+run="$(cd "$(dirname "$0")" && pwd)/../../goat/bin/goat-run.js"
+if [ -f "$run" ]; then out=$(node "$run" 2>&1); rc=$?; else out=$(bash -c "$cmd" 2>&1); rc=$?; fi
 [ $rc -eq 0 ] && exit 0
 if [ $rc -eq 127 ]; then
   # The test runner itself is missing: that is a setup problem, not failing tests, so do not block.
   echo "test gate: test command not found ($cmd); fix .claude/test-command. Not blocking." >&2
   exit 0
 fi
-printf '%s' "$out" | tail -n 40 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.stringify({decision:"block",reason:"Tests are failing. Fix them before you stop.\n"+s}))})'
+printf '%s' "$out" | tail -n 200 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.stringify({decision:"block",reason:"Tests are failing. Fix them before you stop.\n"+s}))})'
 exit 0

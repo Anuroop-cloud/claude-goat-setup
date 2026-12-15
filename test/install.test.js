@@ -55,10 +55,9 @@ function countHook(settings, event, needle) {
     .filter(h => h.command.includes(needle)).length;
 }
 
-test('repo ships the eleven v2 agents and two skills', () => {
-  assert.deepEqual(REPO_AGENTS, ['debugger', 'doc-writer', 'explore', 'implementer', 'planner', 'researcher',
-    'researcher-quick', 'reviewer', 'security-reviewer', 'synthesizer', 'test-runner']);
-  assert.deepEqual(REPO_SKILLS, ['goat-handoff', 'goat-research']);
+test('repo ships the three slim agents and one skill', () => {
+  assert.deepEqual(REPO_AGENTS, ['explore', 'reviewer', 'test-runner']);
+  assert.deepEqual(REPO_SKILLS, ['goat-handoff']);
 });
 
 test('fresh install creates everything once; second install changes nothing', () => {
@@ -88,8 +87,11 @@ test('fresh install creates everything once; second install changes nothing', ()
   assert.equal(countHook(s, 'SubagentStop', 'hooks/goat/log-subagent.js'), 1);
   assert.equal(countHook(s, 'PreToolUse', 'hooks/goat/agent-guard.js'), 1);
   assert.equal(countHook(s, 'PostToolUse', 'hooks/goat/agent-served.js'), 1);
+  assert.equal(countHook(s, 'PreToolUse', 'hooks/goat/test-wrap.js'), 1);
+  assert.equal(countHook(s, 'SessionStart', 'hooks/goat/session-start.js'), 1);
   assert.equal(s.hooks.PreToolUse[0].matcher, 'Agent|Task');
-  assert.equal(s.model, 'sonnet');
+  assert.equal(s.hooks.PreToolUse[1].matcher, 'Bash');
+  assert.equal(s.model, undefined, 'slim sets no main model');
   assert.deepEqual(s.env, { CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1', CLAUDE_CODE_FORK_SUBAGENT: '0' });
 
   const man = readJson(path.join(dir, '.goat-install.json'));
@@ -123,7 +125,6 @@ test('existing settings.json and CLAUDE.md are kept and restored exactly', () =>
     assert.equal(r.code, 0, r.out);
     const s = readJson(path.join(dir, 'settings.json'));
     assert.equal(s.model, 'opus', 'an existing model must be kept');
-    assert.match(r.out, /kept yours/);
     assert.equal(countHook(s, 'PreToolUse', 'echo mine'), 1);
     assert.equal(countHook(s, 'PreToolUse', 'agent-guard.js'), 1);
     assert.equal(countHook(s, 'Stop', 'hooks/goat/check.sh'), 1);
@@ -142,7 +143,7 @@ test('existing settings.json and CLAUDE.md are kept and restored exactly', () =>
 test('conflicting agent not in the manifest aborts with nothing changed', () => {
   const dir = tmp();
   fs.mkdirSync(path.join(dir, 'agents'));
-  fs.writeFileSync(path.join(dir, 'agents', 'planner.md'), 'my own planner\n');
+  fs.writeFileSync(path.join(dir, 'agents', 'reviewer.md'), 'my own reviewer\n');
   const before = snapshot(dir);
   const r = goat(dir, 'install');
   assert.equal(r.code, 1, r.out);
@@ -188,7 +189,7 @@ test('dry run writes nothing, for install and for uninstall', () => {
   const r = goat(dir, 'install', '--dry-run');
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /Would install/);
-  assert.match(r.out, /agent implementer/);
+  assert.match(r.out, /agent reviewer/);
   assert.deepEqual(snapshot(dir), before);
 
   assert.equal(goat(dir, 'install').code, 0);
@@ -267,3 +268,164 @@ test('manifest agent names with path parts are never deleted', () => {
   assert.equal(goat(dir, 'uninstall').code, 0);
   assert.equal(fs.readFileSync(path.join(dir, 'outside.md'), 'utf8'), 'keep me\n');
 });
+
+// ---- v3 -> slim migration ------------------------------------------------
+const V3_AGENTS = ['debugger', 'doc-writer', 'explore', 'implementer', 'planner', 'researcher', 'researcher-quick',
+  'reviewer', 'security-reviewer', 'synthesizer', 'test-runner'];
+test('upgrade over v3 removes old agents, skills, scripts, stale hook entries and the router model', () => {
+  const dir = tmp();
+  const hooksDir = fwd(path.join(dir, 'hooks', 'goat'));
+  const old = ['main-edit-gate.js', 'review-gate.js', 'work-only.js'];
+  const oldCmds = old.map(f => `node "${hooksDir}/${f}"`);
+  fs.mkdirSync(path.join(dir, 'agents'));
+  for (const a of V3_AGENTS) fs.writeFileSync(path.join(dir, 'agents', `${a}.md`), `v3 ${a}\n`);
+  fs.mkdirSync(path.join(dir, 'skills', 'goat-research'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'skills', 'goat-research', 'SKILL.md'), 'v3\n');
+  fs.mkdirSync(path.join(dir, 'hooks', 'goat'), { recursive: true });
+  for (const f of old) fs.writeFileSync(path.join(dir, 'hooks', 'goat', f), '// v3\n');
+  fs.mkdirSync(path.join(dir, 'goat', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'goat', 'bin', 'goat-task.js'), '// v3\n');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+    model: 'sonnet',
+    hooks: {
+      PreToolUse: [{ matcher: 'Edit|Write', hooks: [{ type: 'command', command: oldCmds[0] }] },
+        { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo mine' }] }],
+      Stop: [{ hooks: [{ type: 'command', command: oldCmds[1] }] }],
+    },
+  }, null, 2) + '\n');
+  fs.writeFileSync(path.join(dir, '.goat-install.json'), JSON.stringify({
+    version: 2, created: { agentsDir: true, hooksDir: true, claudeMd: true, settings: true }, claudeMdSeparator: '',
+    agents: V3_AGENTS, skills: ['goat-handoff', 'goat-research'],
+    files: [...old.map(f => `hooks/goat/${f}`), 'goat/bin/goat-task.js'], hookCommands: oldCmds, env: {}, model: 'sonnet',
+  }, null, 2) + '\n');
+
+  const r = goat(dir, 'install');
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'agents')).sort(), REPO_AGENTS.map(a => `${a}.md`).sort());
+  assert.ok(!fs.existsSync(path.join(dir, 'skills', 'goat-research')));
+  for (const f of old) assert.ok(!fs.existsSync(path.join(dir, 'hooks', 'goat', f)), f);
+  assert.ok(!fs.existsSync(path.join(dir, 'goat', 'bin', 'goat-task.js')));
+  const s = readJson(path.join(dir, 'settings.json'));
+  assert.equal(s.model, undefined, 'the v3 router model is removed');
+  const all = JSON.stringify(s.hooks);
+  for (const c of old) assert.ok(!all.includes(c), `stale hook ${c} left in settings.json`);
+  assert.equal(countHook(s, 'PreToolUse', 'echo mine'), 1, 'your own hooks stay');
+  assert.equal(countHook(s, 'Stop', 'hooks/goat/check.sh'), 1);
+  assert.match(r.out, /removed old hook/);
+  const m = readJson(path.join(dir, '.goat-install.json'));
+  assert.equal(m.goatVersion, 'slim');
+  assert.equal(m.mode, 'user');
+});
+
+test('a router model you changed after v3 is kept', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ model: 'opus' }) + '\n');
+  fs.writeFileSync(path.join(dir, '.goat-install.json'), JSON.stringify({ version: 2, created: {}, agents: [], model: 'sonnet' }) + '\n');
+  assert.equal(goat(dir, 'install').code, 0);
+  assert.equal(readJson(path.join(dir, 'settings.json')).model, 'opus');
+});
+
+// ---- project install: <repo>/.claude only, never ~/.claude -----------------
+function goatP(config, ...args) {
+  const r = spawnSync(process.execPath, [GOAT, ...args], { env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
+  return { code: r.status, out: r.stdout + r.stderr, stdout: r.stdout };
+}
+function fakeRepo() {
+  const d = tmp();
+  fs.mkdirSync(path.join(d, '.git', 'info'), { recursive: true });
+  return d;
+}
+const lib = require(path.join(REPO, 'hooks', 'goat-lib.js'));
+const TC = 'python -m pytest -q';
+
+test('project install writes only <repo>/.claude, leaves the user config alone and hides itself from git', () => {
+  const config = tmp();
+  fs.writeFileSync(path.join(config, 'settings.json'), '{"model":"haiku"}\n');
+  fs.mkdirSync(path.join(config, 'agents'));
+  fs.writeFileSync(path.join(config, 'agents', 'planner.md'), 'his v2 planner\n');
+  const before = snapshot(config);
+  const repo = fakeRepo();
+  const r = goatP(config, 'install', '--project', repo, '--test-command', TC);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(snapshot(config), before, 'the user config dir must not change');
+  const c = path.join(repo, '.claude');
+  assert.deepEqual(fs.readdirSync(path.join(c, 'agents')).sort(), REPO_AGENTS.map(a => `${a}.md`).sort());
+  assert.equal(fs.readFileSync(path.join(c, 'test-command'), 'utf8'), TC + '\n');
+  const s = readJson(path.join(c, 'settings.json'));
+  for (const g of Object.values(s.hooks).flat()) for (const h of g.hooks) {
+    assert.match(h.command, /^(node|bash) "\$\{CLAUDE_PROJECT_DIR\}\/\.claude\/hooks\/goat\/[a-z-]+\.(js|sh)"$/, h.command);
+  }
+  // Nothing installed names the repo's own path, so any folder gives the same files.
+  for (const [rel] of Object.entries(lib.fileHashes(c))) {
+    const t = fs.readFileSync(path.join(c, rel), 'utf8');
+    assert.ok(!t.includes(fwd(repo)) && !t.includes(repo), `${rel} contains the repo path`);
+    assert.ok(!t.includes('{{GOAT_'), `${rel} has an unrendered placeholder`);
+  }
+  assert.match(fs.readFileSync(path.join(c, 'agents', 'test-runner.md'), 'utf8'), /node "\$\(git rev-parse --show-toplevel\)\/\.claude\/goat\/bin\/goat-run\.js"/);
+  const ex = fs.readFileSync(path.join(repo, '.git', 'info', 'exclude'), 'utf8').split('\n');
+  for (const x of ['.claude/', '.goat/', 'HANDOFF.md']) assert.ok(ex.includes(x), x);
+  const m = readJson(path.join(c, '.goat-install.json'));
+  assert.equal(m.goatVersion, 'slim');
+  assert.equal(m.mode, 'project');
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO, encoding: 'utf8' });
+  if (head.status === 0) assert.match(m.goatCommit, new RegExp(`^${head.stdout.trim()}(-dirty)?$`));
+  const again = goatP(config, 'install', '--project', repo, '--test-command', TC);
+  assert.match(again.out, /already up to date/);
+  assert.equal(fs.readFileSync(path.join(repo, '.git', 'info', 'exclude'), 'utf8').split('.goat/').length, 2, 'exclude lines added once');
+});
+
+test('two repos in different folders get byte-identical installs and the manifest predicts them', () => {
+  const config = tmp();
+  const a = fakeRepo();
+  const b = path.join(fakeRepo(), 'deeper folder');
+  fs.mkdirSync(path.join(b, '.git'), { recursive: true });
+  assert.equal(goatP(config, 'install', '--project', a, '--test-command', TC).code, 0);
+  assert.equal(goatP(config, 'install', '--project', b, '--test-command', TC).code, 0);
+  const ha = lib.fileHashes(path.join(a, '.claude'));
+  assert.deepEqual(lib.fileHashes(path.join(b, '.claude')), ha);
+  const man = goatP(config, 'manifest', '--test-command', TC);
+  assert.equal(man.code, 0, man.out);
+  const exp = JSON.parse(man.stdout);
+  assert.deepEqual(exp.files, ha);
+  assert.equal(exp.fingerprint, lib.fingerprint(ha));
+  assert.equal(exp.goatVersion, 'slim');
+  const v = goatP(config, 'verify', '--project', a, '--test-command', TC);
+  assert.equal(v.code, 0, v.out);
+  const vj = JSON.parse(v.stdout);
+  assert.equal(vj.ok, true);
+  assert.equal(vj.installedFingerprint, exp.fingerprint);
+  // Without the same test command the files differ, so verify must fail.
+  assert.equal(goatP(config, 'verify', '--project', a).code, 1);
+});
+
+test('verify catches a leftover old agent, an edited hook and a wrong goat commit', () => {
+  const config = tmp();
+  const repo = fakeRepo();
+  assert.equal(goatP(config, 'install', '--project', repo).code, 0);
+  const c = path.join(repo, '.claude');
+  fs.writeFileSync(path.join(c, 'agents', 'planner.md'), '---\nname: planner\nmodel: opus\n---\n');
+  fs.appendFileSync(path.join(c, 'hooks', 'goat', 'agent-guard.js'), '\n// edited\n');
+  const mp = path.join(c, '.goat-install.json');
+  const m = readJson(mp); m.goatCommit = '1f2293a'; fs.writeFileSync(mp, JSON.stringify(m));
+  const v = goatP(config, 'verify', '--project', repo);
+  assert.equal(v.code, 1, v.out);
+  const vj = JSON.parse(v.stdout);
+  assert.equal(vj.ok, false);
+  assert.ok(vj.problems.some(p => /^extra .*agents\/planner\.md$/.test(p)), vj.problems.join('\n'));
+  assert.ok(vj.problems.some(p => /^different: \.claude\/hooks\/goat\/agent-guard\.js$/.test(p)), vj.problems.join('\n'));
+  assert.ok(vj.problems.some(p => /goat commit 1f2293a/.test(p)), vj.problems.join('\n'));
+});
+
+test('project uninstall removes what it installed and keeps the user config untouched', () => {
+  const config = tmp();
+  fs.writeFileSync(path.join(config, 'settings.json'), '{}\n');
+  const before = snapshot(config);
+  const repo = fakeRepo();
+  assert.equal(goatP(config, 'install', '--project', repo, '--test-command', TC).code, 0);
+  const u = goatP(config, 'uninstall', '--project', repo);
+  assert.equal(u.code, 0, u.out);
+  const left = fs.readdirSync(path.join(repo, '.claude')).filter(n => !n.startsWith('backup-goat-'));
+  assert.deepEqual(left, [], `left behind: ${left.join(', ')}`);
+  assert.deepEqual(snapshot(config), before);
+});
+

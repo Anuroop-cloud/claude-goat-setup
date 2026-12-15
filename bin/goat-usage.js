@@ -6,7 +6,7 @@
 //   2. How many tokens went to each model, and what share went to Opus?
 //
 //   goat-usage [--since 24h|7d|2026-12-01] [--project <substring>] [--session <id>]
-//              [--prices prices.json] [--json] [--dir <claude config dir>]
+//              [--prices prices.json] [--json] [--dir <claude config dir>] [--log <routing-log.jsonl>]
 //
 // Transcripts: <dir>/projects/<project>/<session>.jsonl (main conversation) and
 // <dir>/projects/<project>/<session>/subagents/agent-<id>.jsonl (subagents).
@@ -24,6 +24,8 @@ const args = process.argv.slice(2);
 const opt = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 const DIR = opt('--dir') || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const AS_JSON = args.includes('--json');
+// A project install logs to <project>/.goat/routing-log.jsonl: pass it with --log.
+const LOG = opt('--log') || path.join(DIR, 'routing-log.jsonl');
 
 function parseSince(s) {
   if (!s) return 0;
@@ -79,7 +81,7 @@ const total = a => a.input + a.output + a.cache_write + a.cache_read;
 function readRoutingLog() {
   const byAgent = {};
   const byToolUse = {};
-  for (const f of [path.join(DIR, 'routing-log.jsonl.1'), path.join(DIR, 'routing-log.jsonl')]) {
+  for (const f of [LOG + '.1', LOG]) {
     let text = '';
     try { text = fs.readFileSync(f, 'utf8'); } catch (e) { continue; }
     for (const line of text.split('\n')) {

@@ -2,18 +2,27 @@
 // GOAT orchestrator installer / uninstaller. Called by install.sh, install.ps1,
 // uninstall.sh and uninstall.ps1 so that every platform runs the same logic.
 //
-//   node scripts/goat.js install   [--force] [--dry-run]
-//   node scripts/goat.js uninstall [--force] [--dry-run]
+//   node scripts/goat.js install   [--force] [--dry-run] [--project <repo> [--test-command "<cmd>"]]
+//   node scripts/goat.js uninstall [--force] [--dry-run] [--project <repo>]
+//   node scripts/goat.js manifest  [--test-command "<cmd>"]     expected files + fingerprint of a project install
+//   node scripts/goat.js verify    --project <repo> [--test-command "<cmd>"]
+//                                  compare <repo>/.claude with that manifest; exit 1 on any difference
 //
-// Target: $CLAUDE_CONFIG_DIR if set, else ~/.claude (os.homedir()).
+// Target: <repo>/.claude with --project (a project install: only sessions
+// started in that repo see it, and ~/.claude is never touched), else
+// $CLAUDE_CONFIG_DIR if set, else ~/.claude (os.homedir()).
+// A project install writes paths that do not depend on where the repo is
+// (hooks use ${CLAUDE_PROJECT_DIR}), so the same goat commit always gives the
+// same files and the same fingerprint, on any machine.
 // What it manages (everything else in the target is left alone):
 //   agents/<name>.md             one per file in the repo's agents/
 //   skills/<name>/...            one folder per skill in the repo's skills/
 //   hooks/goat/*                 hook scripts
-//   goat/bin/*                   goat-task and goat-usage
+//   goat/bin/*                   goat-run, goat-review-pack and goat-usage
 //   CLAUDE.md                    routing block between goat markers
-//   settings.json                hook entries, env keys and "model" (only keys
-//                                that are absent; existing values are kept)
+//   settings.json                hook entries and env keys (only keys that are
+//                                absent; existing values are kept)
+//   test-command                 project install with --test-command only
 // Every file it changes is first copied to <target>/backup-goat-<timestamp>/.
 // Running install twice changes nothing the second time. --dry-run prints what
 // would change and writes nothing.
@@ -22,8 +31,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { spawnSync } = require('child_process');
+const lib = require('../hooks/goat-lib');
+
 const REPO = path.resolve(__dirname, '..');
-const TARGET = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+const argv = process.argv.slice(2);
+const optVal = k => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : null; };
+const PROJECT = optVal('--project') ? path.resolve(optVal('--project')) : null;
+const TEST_COMMAND = optVal('--test-command');
+const TARGET = PROJECT ? path.join(PROJECT, '.claude') : (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
+const GOAT_VERSION = 'slim';
 const AGENTS_SRC = path.join(REPO, 'agents');
 const SKILLS_SRC = path.join(REPO, 'skills');
 const HOOKS_SRC = path.join(REPO, 'hooks');
@@ -51,7 +68,7 @@ const HOOK_FILES = listFiles(HOOKS_SRC);
 const BIN_FILES = listFiles(BIN_SRC);
 const SHIPPED_FILES = [...HOOK_FILES.map(f => `hooks/goat/${f}`), ...BIN_FILES.map(f => `goat/bin/${f}`)];
 
-const args = process.argv.slice(2);
+const args = argv;
 const cmd = args[0];
 const force = args.includes('--force');
 const DRY = args.includes('--dry-run');
@@ -59,8 +76,19 @@ const DRY = args.includes('--dry-run');
 const fwd = p => p.split(path.sep).join('/');
 const read = p => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null);
 const lf = s => s.replace(/\r\n/g, '\n');
-// Placeholders used in agents, skills, rules and the hook template.
-const render = s => lf(s).split('{{GOAT_HOOKS_DIR}}').join(fwd(HOOKS_DIR)).split('{{GOAT_BIN_DIR}}').join(fwd(BIN_DIR));
+// Placeholders used in agents, skills, rules and the hook template. A project
+// install uses paths that do not depend on where the repo is: hooks get
+// ${CLAUDE_PROJECT_DIR} (Claude Code sets it for hook commands), and agents
+// and rules find bin scripts from the repo root (git rev-parse), wherever the shell has cd'd.
+const HOOKS_RENDER = PROJECT ? '${CLAUDE_PROJECT_DIR}/.claude/hooks/goat' : fwd(HOOKS_DIR);
+const BIN_RENDER = PROJECT ? '$(git rev-parse --show-toplevel)/.claude/goat/bin' : fwd(BIN_DIR);
+const render = s => lf(s).split('{{GOAT_HOOKS_DIR}}').join(HOOKS_RENDER).split('{{GOAT_BIN_DIR}}').join(BIN_RENDER);
+function goatCommit() {
+  const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO, encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  const dirty = spawnSync('git', ['status', '--porcelain', '--', 'agents', 'hooks', 'bin', 'rules', 'settings', 'skills', 'scripts'], { cwd: REPO, encoding: 'utf8' });
+  return r.stdout.trim() + (dirty.status === 0 && dirty.stdout.trim() ? '-dirty' : '');
+}
 const srcText = p => render(fs.readFileSync(p, 'utf8'));
 const skillFiles = s => listFiles(path.join(SKILLS_SRC, s));
 
@@ -236,6 +264,19 @@ function install() {
       }
     }
   }
+  // Hook entries an earlier GOAT version added that this one no longer ships
+  // (v2/v3: main-edit-gate, review-gate). Without this they would stay in
+  // settings.json pointing at deleted scripts.
+  for (const old of manifest.hookCommands) {
+    if (cmds.includes(old)) continue;
+    for (const event of Object.keys(j.hooks)) {
+      if (!Array.isArray(j.hooks[event])) continue;
+      const before = JSON.stringify(j.hooks[event]);
+      j.hooks[event] = j.hooks[event].map(g => ({ ...g, hooks: (g.hooks || []).filter(h => h.command !== old) })).filter(g => g.hooks.length);
+      if (JSON.stringify(j.hooks[event]) !== before) { touched = true; changes.push(`settings.json removed old hook ${event}: ${old}`); }
+      if (!j.hooks[event].length) delete j.hooks[event];
+    }
+  }
   manifest.hookCommands = cmds;
   const sp = settingsPlan();
   j.env = j.env || {};
@@ -244,8 +285,11 @@ function install() {
     else if (j.env[k] !== v && manifest.env[k] === undefined) warnings.push(`settings.json env ${k} is "${j.env[k]}"; GOAT expects "${v}". Kept yours.`);
   }
   if (Object.keys(j.env).length === 0) delete j.env;
-  if (j.model === undefined) { j.model = sp.model; manifest.model = sp.model; touched = true; changes.push(`settings.json model=${sp.model}`); }
-  else if (j.model !== sp.model && manifest.model === undefined) warnings.push(`Your main model is "${j.model}". GOAT v2 assumes "${sp.model}" as the router; kept yours (run /model ${sp.model} to try it).`);
+  // Slim sets no main model: it is picked per task (see rules/routing.md).
+  // A model that v2 or v3 set, and that you have not changed since, is removed.
+  if (sp.model === undefined && manifest.model !== undefined && j.model === manifest.model) {
+    delete j.model; delete manifest.model; touched = true; changes.push('settings.json removed the router model an earlier GOAT version set');
+  }
   for (const k of sp.warnIfSet) {
     if ((j.env && j.env[k] !== undefined) || process.env[k] !== undefined) {
       warnings.push(`${k} is set; it overrides per-agent ${k.includes('EFFORT') ? 'effort' : 'models'}, so GOAT routing will not work as designed. Unset it.`);
@@ -253,7 +297,30 @@ function install() {
   }
   if (touched) write(sPath, JSON.stringify(j, null, 2) + '\n');
 
+  // 6. Project install only: the test command and git excludes.
+  if (PROJECT) {
+    if (TEST_COMMAND) {
+      const tc = path.join(TARGET, 'test-command');
+      if (read(tc) !== TEST_COMMAND + '\n') { write(tc, TEST_COMMAND + '\n'); changes.push(`test-command: ${TEST_COMMAND}`); }
+      manifest.testCommand = TEST_COMMAND;
+    }
+    const exclude = path.join(PROJECT, '.git', 'info', 'exclude');
+    if (fs.existsSync(path.join(PROJECT, '.git'))) {
+      const cur = read(exclude) || '';
+      const need = ['.claude/', '.goat/', 'HANDOFF.md'].filter(x => !cur.split(/\r?\n/).includes(x));
+      if (need.length && !DRY) {
+        fs.mkdirSync(path.dirname(exclude), { recursive: true });
+        fs.appendFileSync(exclude, (cur && !cur.endsWith('\n') ? '\n' : '') + need.join('\n') + '\n');
+      }
+      if (need.length) changes.push(`.git/info/exclude: ${need.join(' ')}`);
+    }
+  }
+
   manifest.version = 2;
+  manifest.goatVersion = GOAT_VERSION;
+  manifest.mode = PROJECT ? 'project' : 'user';
+  const commit = goatCommit();
+  if (manifest.goatCommit !== commit) { manifest.goatCommit = commit; if (!changes.length) changes.push(`recorded goat commit ${commit}`); }
   if (changes.length && !DRY) fs.writeFileSync(MANIFEST, JSON.stringify(manifest, null, 2) + '\n');
   report(DRY ? 'Would install' : 'Installed', changes, warnings);
 }
@@ -263,6 +330,12 @@ function uninstall() {
   const warnings = [];
   const manifest = loadManifest();
   if (!manifest) { console.log(`GOAT is not installed in ${TARGET} (no .goat-install.json). Nothing to do.`); return; }
+  if (manifest.testCommand) {
+    const tc = path.join(TARGET, 'test-command');
+    const cur = read(tc);
+    if (cur !== null && lf(cur) === manifest.testCommand + '\n') { remove(tc); changes.push('test-command'); }
+    else if (cur !== null) warnings.push('Keeping test-command: you changed it after install.');
+  }
 
   for (const a of manifest.agents) {
     if (!SAFE_NAME.test(a)) { warnings.push(`Ignoring odd agent name in .goat-install.json: ${JSON.stringify(a)}`); continue; }
@@ -372,6 +445,44 @@ function report(verb, changes, warnings) {
   if (DRY) console.log('Dry run: nothing was written.');
 }
 
+// Expected files of a project install of this commit, computed by installing
+// into a throwaway repo. Project installs do not depend on the repo's path, so
+// this is exactly what any project install of this commit must contain.
+function expected() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goat-manifest-'));
+  try {
+    const repo = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const a = [__filename, 'install', '--project', repo];
+    if (TEST_COMMAND) a.push('--test-command', TEST_COMMAND);
+    const r = spawnSync(process.execPath, a, { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: path.join(tmpRoot, 'unused') } });
+    if (r.status !== 0) { console.error(r.stdout + r.stderr); process.exit(1); }
+    const files = lib.fileHashes(path.join(repo, '.claude'));
+    return { goatVersion: GOAT_VERSION, goatCommit: goatCommit(), testCommand: TEST_COMMAND || null, fingerprint: lib.fingerprint(files), files };
+  } finally { fs.rmSync(tmpRoot, { recursive: true, force: true }); }
+}
+function verify() {
+  if (!PROJECT) { console.error('verify needs --project <repo>'); process.exit(2); }
+  const exp = expected();
+  const got = lib.fileHashes(TARGET);
+  const problems = [];
+  for (const [f, h] of Object.entries(exp.files)) {
+    if (!(f in got)) problems.push(`missing: .claude/${f}`);
+    else if (got[f] !== h) problems.push(`different: .claude/${f}`);
+  }
+  for (const f of Object.keys(got)) if (!(f in exp.files)) problems.push(`extra (not in goat ${GOAT_VERSION} ${exp.goatCommit}): .claude/${f}`);
+  let man = {};
+  try { man = JSON.parse(read(MANIFEST) || '{}'); } catch (e) { problems.push('.claude/.goat-install.json is not valid JSON'); }
+  if (man.goatVersion !== GOAT_VERSION) problems.push(`.goat-install.json says goatVersion ${JSON.stringify(man.goatVersion)}, expected "${GOAT_VERSION}"`);
+  if (man.goatCommit !== exp.goatCommit) problems.push(`.goat-install.json says goat commit ${man.goatCommit}, this repo is at ${exp.goatCommit}`);
+  const out = { ok: problems.length === 0, goatVersion: GOAT_VERSION, goatCommit: exp.goatCommit, expectedFingerprint: exp.fingerprint,
+    installedFingerprint: lib.fingerprint(got), files: Object.keys(exp.files).length, problems };
+  console.log(JSON.stringify(out, null, 2));
+  process.exit(out.ok ? 0 : 1);
+}
+
 if (cmd === 'install') install();
 else if (cmd === 'uninstall') uninstall();
-else { console.error('usage: node scripts/goat.js install|uninstall [--force] [--dry-run]'); process.exit(2); }
+else if (cmd === 'manifest') console.log(JSON.stringify(expected(), null, 2));
+else if (cmd === 'verify') verify();
+else { console.error('usage: node scripts/goat.js install|uninstall|manifest|verify [--force] [--dry-run] [--project <repo>] [--test-command "<cmd>"]'); process.exit(2); }

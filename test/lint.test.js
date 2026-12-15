@@ -67,11 +67,24 @@ test('every agent has valid frontmatter', () => {
   assert.ok(names.has('Explore'), 'Explore override must be named exactly "Explore"');
 });
 
-test('read-only agents carry the work-only write guard', () => {
-  for (const f of ['reviewer', 'security-reviewer', 'test-runner', 'debugger', 'planner', 'researcher', 'synthesizer']) {
-    const text = read(`agents/${f}.md`);
-    if (!/\b(Write|Edit)\b/.test(fm(text).tools)) continue;
-    assert.match(text, /work-only\.js/, `${f} can write but has no work-only hook`);
+test('slim ships exactly Explore, test-runner and reviewer, and none of them can write files', () => {
+  const byName = Object.fromEntries(agents.map(f => [fm(read(`agents/${f}`)).name, fm(read(`agents/${f}`))]));
+  assert.deepEqual(Object.keys(byName).sort(), ['Explore', 'reviewer', 'test-runner']);
+  assert.equal(byName.Explore.model, 'haiku');
+  assert.equal(byName['test-runner'].model, 'haiku');
+  assert.equal(byName.reviewer.model, 'opus');
+  for (const [n, m] of Object.entries(byName)) assert.ok(!/\b(Write|Edit|NotebookEdit)\b/.test(m.tools), `${n} must not edit files`);
+});
+
+test('nothing shipped still refers to removed v2/v3 parts', () => {
+  const gone = ['planner', 'implementer', 'debugger', 'doc-writer', 'synthesizer', 'security-reviewer', 'researcher',
+    'goat-task', 'main-edit-gate', 'review-gate', 'work-only', 'goat-research', '.goat/work', '.claude/work'];
+  const files = ['rules/routing.md', 'settings/hooks.json', 'settings/env.json', 'skills/goat-handoff/SKILL.md',
+    ...agents.map(a => `agents/${a}`), ...fs.readdirSync(path.join(REPO, 'hooks')).map(f => `hooks/${f}`),
+    ...fs.readdirSync(path.join(REPO, 'bin')).map(f => `bin/${f}`)];
+  for (const f of files) {
+    const t = read(f);
+    for (const g of gone) assert.ok(!new RegExp(`(^|[^\\w-])${g.replace(/[.]/g, '\\.')}([^\\w-]|$)`, 'm').test(t), `${f} mentions ${g}`);
   }
 });
 
@@ -91,7 +104,7 @@ test('JSON files parse and hook template uses only known placeholders', () => {
   for (const f of ['settings/hooks.json', 'settings/env.json']) JSON.parse(read(f));
   const hooks = JSON.parse(read('settings/hooks.json')).hooks;
   for (const [event, groups] of Object.entries(hooks)) {
-    assert.ok(['PreToolUse', 'PostToolUse', 'SubagentStop', 'Stop'].includes(event), event);
+    assert.ok(['SessionStart', 'PreToolUse', 'PostToolUse', 'SubagentStop', 'Stop'].includes(event), event);
     for (const g of groups) for (const h of g.hooks) {
       assert.equal(h.type, 'command');
       for (const p of h.command.match(/\{\{[A-Z_]+\}\}/g) || []) assert.ok(PLACEHOLDERS.has(p), p);
@@ -110,13 +123,4 @@ test('agents named in the routing rules all exist', () => {
   const names = agents.map(f => fm(read(`agents/${f}`)).name);
   const rules = read('rules/routing.md');
   for (const n of names) assert.ok(rules.includes(n), `routing rules never mention ${n}`);
-});
-
-test('hooks and goat-task agree on where task folders live (v3: .goat/work)', () => {
-  const lib = require(path.join(REPO, 'hooks', 'goat-lib.js'));
-  assert.deepEqual(lib.WORK_REL, ['.goat', 'work']);
-  assert.match(read('bin/goat-task.js'), /const WORK_REL = \['\.goat', 'work'\];/);
-  for (const f of ['skills/goat-handoff/SKILL.md', 'rules/routing.md', ...agents.map(a => `agents/${a}`)]) {
-    assert.ok(!read(f).includes('.claude/work'), `${f} still points at .claude/work`);
-  }
 });

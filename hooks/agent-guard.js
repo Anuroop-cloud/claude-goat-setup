@@ -42,8 +42,7 @@ const lib = require('./goat-lib');
           permissionDecision: 'deny',
           permissionDecisionReason:
             `GOAT guard: ${who} would run on the parent model (${r.why}). ` +
-            'Use a GOAT agent (Explore, researcher-quick, researcher, synthesizer, planner, implementer, ' +
-            'test-runner, debugger, reviewer, security-reviewer, doc-writer) or pass model explicitly. ' +
+            'Use a GOAT agent (Explore, test-runner, reviewer) or pass model explicitly. ' +
             'The user can set GOAT_GUARD=off to bypass.',
         },
       }));

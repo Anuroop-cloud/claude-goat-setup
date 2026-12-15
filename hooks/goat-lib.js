@@ -1,19 +1,32 @@
 // Shared helpers for the GOAT hooks and bin scripts. No dependencies.
 'use strict';
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
 const CONFIG_DIR = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-const LOG_FILE = () => path.join(CONFIG_DIR(), 'routing-log.jsonl');
+// Slim: everything GOAT writes in a project goes under <project>/.goat/
+// (logs/, review/, HANDOFF.md stays at the root). Not under .claude/, where
+// round 2 saw writes denied.
+const GOAT_REL = '.goat';
+const goatDir = root => path.join(root, GOAT_REL);
+
+// Where this copy of the hooks is installed: "project" when it sits in
+// <project>/.claude/hooks/goat, "user" when it sits in the config dir.
+function installRoot() { return path.resolve(__dirname, '..', '..'); }
+function installMode() {
+  const r = installRoot();
+  return path.basename(r) === '.claude' && path.resolve(r) !== path.resolve(CONFIG_DIR()) ? 'project' : 'user';
+}
+// Routing log: GOAT_LOG_FILE if set; for a project install <project>/.goat/routing-log.jsonl;
+// for a user install <config dir>/routing-log.jsonl (as in v2 and v3).
+function LOG_FILE() {
+  if (process.env.GOAT_LOG_FILE) return process.env.GOAT_LOG_FILE;
+  if (installMode() === 'project') return path.join(path.dirname(installRoot()), GOAT_REL, 'routing-log.jsonl');
+  return path.join(CONFIG_DIR(), 'routing-log.jsonl');
+}
 const LOG_MAX_BYTES = 10 * 1024 * 1024;
-// v3: task folders live in <project>/.goat/work/<slug>/, outside .claude/.
-// Reason (hypothesis, not verified): Claude Code appears to guard writes under
-// .claude/ even with an allow rule; round 2 saw .claude/work writes denied.
-// bin/goat-task.js keeps its own copy of this constant (it runs without the
-// hooks folder); test/lint.test.js checks that the two agree.
-const WORK_REL = ['.goat', 'work'];
-const workDir = root => path.join(root, ...WORK_REL);
 
 // Built-in agent types that run on the parent's model unless a model is passed.
 // Explore is listed because without a user/project override it runs on Opus
@@ -137,36 +150,33 @@ function readLog() {
   return out;
 }
 
-// Newest modification time (ms) of any code change in the working tree:
-// modified, added or untracked files reported by git status, except GOAT and
-// Claude files. Also counts HEAD's commit time when HEAD changed after
-// sinceMs, so a change that was committed still counts. Deleted files have no
-// mtime and are counted as "now" only if sinceMs is given. Returns 0 when
-// nothing changed or git is unavailable.
-function lastCodeChange(root, sinceMs) {
-  const { spawnSync } = require('child_process');
-  const git = args => spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const st = git(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  if (st.status !== 0) return 0;
-  let newest = 0;
-  const entries = st.stdout.split('\0');
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    if (!e || e.length < 4) continue;
-    const code = e.slice(0, 2);
-    let file = e.slice(3);
-    if (code[0] === 'R' || code[0] === 'C') i++;            // -z puts the old name next
-    const top = file.split('/')[0];
-    if (top === '.goat' || top === '.claude') continue;
-    if (code.includes('D')) { if (sinceMs) newest = Math.max(newest, Date.now()); continue; }
-    try { newest = Math.max(newest, fs.statSync(path.join(root, file)).mtimeMs); } catch (err) { /* raced away */ }
+// Fingerprint of an installed GOAT config: sha256 of every file under dir
+// (forward-slash relative path + NUL + bytes), sorted by path. Bookkeeping
+// files that change on their own are left out. Same files give the same
+// fingerprint on every OS, because the installer writes LF line endings.
+const FP_SKIP = new Set(['.goat-install.json', 'settings.local.json']);
+function listFilesDeep(dir, base = dir, out = []) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return out; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    const rel = path.relative(base, p).split(path.sep).join('/');
+    if (e.isDirectory()) { if (!/^backup-goat-/.test(e.name)) listFilesDeep(p, base, out); }
+    else if (e.isFile() && !FP_SKIP.has(rel)) out.push(rel);
   }
-  const head = git(['log', '-1', '--format=%ct']);
-  if (head.status === 0 && head.stdout.trim()) {
-    const t = Number(head.stdout.trim()) * 1000;
-    if (sinceMs && t >= sinceMs) newest = Math.max(newest, t);
+  return out.sort();
+}
+function fileHashes(dir) {
+  const out = {};
+  for (const rel of listFilesDeep(dir)) {
+    out[rel] = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, ...rel.split('/')))).digest('hex');
   }
-  return newest;
+  return out;
+}
+function fingerprint(hashes) {
+  const h = crypto.createHash('sha256');
+  for (const rel of Object.keys(hashes).sort()) h.update(rel + '\0' + hashes[rel] + '\n');
+  return h.digest('hex');
 }
 
 function expandHome(p) {
@@ -175,6 +185,7 @@ function expandHome(p) {
 }
 
 module.exports = {
-  CONFIG_DIR, LOG_FILE, BUILTIN_INHERITS, MODEL_ALIASES, WORK_REL, workDir, readLog, lastCodeChange,
+  CONFIG_DIR, LOG_FILE, BUILTIN_INHERITS, MODEL_ALIASES, GOAT_REL, goatDir, installRoot, installMode, readLog,
   readStdin, appendLog, frontmatter, resolveAgent, expectedModel, modelMatches, expandHome, projectRoot,
+  listFilesDeep, fileHashes, fingerprint,
 };

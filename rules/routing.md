@@ -1,26 +1,17 @@
-## GOAT v3 routing
-You are the router (Sonnet). Do T0 yourself; delegate the rest. Opus is called in for a step, never left running.
+## GOAT slim
+One session builds, tests and fixes. Subagents only for noisy, self-contained jobs. Opus reviews once, only when the change is risky.
 
-**Standing user instruction:** the user asks you to use the GOAT subagents for all T1+ work; this is that request, so the "spawn only when asked" default does not apply. For T1+ never write code yourself; run the tier's flow in order. A hook blocks bigger main-session edits.
+**Model, chosen once at the start, never switched mid-task** (switching throws the prompt cache away): Sonnet medium when the task touches 3 files or fewer, the spec is clear, and nothing on the risk list applies. Opus medium for everything else. The user or the command line picks it; do not change it yourself.
 
-**Code tiers** (rules, not guesses; highest match wins; a project CLAUDE.md can add triggers):
-| Tier | When | Flow |
-|---|---|---|
-| T0 | question, typo, rename, config value, one file under ~20 lines | do it yourself, no subagents |
-| T1 | normal feature or fix, cause clear | Explore (only if location unknown) → implementer → test-runner |
-| T2 | any heavy trigger | [planner] → implementer → test-runner → reviewer |
-| T3 | prod, real-data migrations, destructive data ops, security | T2 + planner + security-reviewer; ask before irreversible steps |
+**Risk list**: auth, permissions, tenant or user isolation; parsing untrusted files or input; concurrency, queues, retries, idempotency; migrations, deletes, schema changes; money; public API contracts; a diff over about 300 lines; a failure fixed twice.
 
-Heavy triggers: auth, permissions, tenant/user isolation; concurrency, queues, retries, idempotency; DB schema or migrations; money/billing; public API contracts; >3 files or ~150 changed lines; bug cause still unknown after one failed fix.
+**How to build**
+1. Spec to tests first: list every case the spec names (every input it says to reject, every limit, every error) and write a test for each before the code.
+2. Build in small steps. After each step run the tests as a plain command, e.g. `python -m pytest -q`. A hook keeps the full output in `.goat/logs/` and shows you the exit code, the counts and every line of every failure. Decide from the exit code, never from a summary.
+3. Explore (Haiku) only to locate code in an unfamiliar repo. test-runner (Haiku) only when the test output says it was cut for length.
 
-**T2**: planner only if `goat-task size` says so; reviewer always last.
+**Review once, only if risky** (any item on the risk list): when the tests pass, run `node "{{GOAT_BIN_DIR}}/goat-review-pack.js" --spec <spec file>` and pass the printed pack path to the reviewer agent. Fix every blocking issue it reports, rerun the tests, and run a second review only if the first found a blocker. Never more than two reviews. If the second still fails, write what is left in NOTES.md.
 
-**Docs only** (no behaviour change) → doc-writer.
+**Handoff**: at a task switch, or when context passes about 100k tokens, write HANDOFF.md with the goat-handoff skill, then the user runs /clear.
 
-**Research tiers**: R1 one fact → researcher-quick. R2 how-to or compare → researcher. R3 architecture choice, novel problem, conflicting sources, literature → use the goat-research skill (parallel researchers, then one synthesizer).
-
-**Handoff** (T1+, R3): `node "{{GOAT_BIN_DIR}}/goat-task.js" new <slug> --goal "..." --tier T2`, fill its sections; pass the folder path in every delegation. Follow goat-handoff; decide from reports and logs/test-*.json, not summaries. A summary with UNSURE > 0 means read the report before moving on.
-
-**Escalation** (per failing step): 1 retry the same agent once with the error and log path → 2 test failures go to debugger, then implementer with `effort` one level up → 3 implementer with `model: "opus"` → 4 stop, write what was tried under Escalations in task.md, ask the user. Review FAIL → implementer with reviewer.md; second review FAIL → implementer on opus; max 2 review loops.
-
-**Model hygiene**: pass `model` only at escalation step 3. No general-purpose, Plan or forks: the guard hook blocks launches that inherit your model. No agent teams for normal work. /clear between unrelated tasks.
+**Model hygiene**: no general-purpose, Plan or forked subagents (a hook blocks launches that would run on your model). No agent teams.

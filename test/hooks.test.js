@@ -46,22 +46,22 @@ const decision = r => (r.json && r.json.hookSpecificOutput ? r.json.hookSpecific
 
 test('guard allows a GOAT agent whose file pins a model, and logs the launch', () => {
   const { config, project } = setup();
-  const r = run('agent-guard.js', launch(project, { subagent_type: 'implementer' }), { CLAUDE_CONFIG_DIR: config });
+  const r = run('agent-guard.js', launch(project, { subagent_type: 'reviewer' }), { CLAUDE_CONFIG_DIR: config });
   assert.equal(r.code, 0, r.err);
   assert.equal(decision(r), undefined, r.out);
   const [e] = log(config);
   assert.equal(e.event, 'launch');
-  assert.equal(e.subagent_type, 'implementer');
-  assert.equal(e.expected_model, 'sonnet');
-  assert.equal(e.effort, 'medium');
+  assert.equal(e.subagent_type, 'reviewer');
+  assert.equal(e.expected_model, 'opus');
+  assert.equal(e.effort, 'high');
   assert.equal(e.decision, 'allow');
 });
 
 test('guard: a per-call model wins over the agent file', () => {
   const { config, project } = setup();
-  const r = run('agent-guard.js', launch(project, { subagent_type: 'implementer', model: 'opus' }), { CLAUDE_CONFIG_DIR: config });
+  const r = run('agent-guard.js', launch(project, { subagent_type: 'reviewer', model: 'sonnet' }), { CLAUDE_CONFIG_DIR: config });
   assert.equal(decision(r), undefined, r.out);
-  assert.equal(log(config)[0].expected_model, 'opus');
+  assert.equal(log(config)[0].expected_model, 'sonnet');
 });
 
 test('guard denies launches that would inherit the parent model', () => {
@@ -85,10 +85,10 @@ test('guard allows general-purpose when a model is passed', () => {
 test('guard: a project agent overrides the user agent of the same name', () => {
   const { config, project } = setup();
   fs.mkdirSync(path.join(project, '.claude', 'agents'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.claude', 'agents', 'impl.md'), '---\nname: implementer\nmodel: opus\n---\n');
-  run('agent-guard.js', launch(project, { subagent_type: 'implementer' }), { CLAUDE_CONFIG_DIR: config });
+  fs.writeFileSync(path.join(project, '.claude', 'agents', 'impl.md'), '---\nname: test-runner\nmodel: sonnet\n---\n');
+  run('agent-guard.js', launch(project, { subagent_type: 'test-runner' }), { CLAUDE_CONFIG_DIR: config });
   const [e] = log(config);
-  assert.equal(e.expected_model, 'opus');
+  assert.equal(e.expected_model, 'sonnet');
   assert.equal(e.definition_source, 'project');
 });
 
@@ -121,8 +121,8 @@ test('served hook is silent when the model matches', () => {
   const { config, project } = setup();
   const post = {
     session_id: 's1', cwd: project, hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_use_id: 'tu3',
-    tool_input: { subagent_type: 'implementer' },
-    tool_response: { status: 'completed', agentId: 'a3', resolvedModel: 'claude-sonnet-5-5' },
+    tool_input: { subagent_type: 'test-runner' },
+    tool_response: { status: 'completed', agentId: 'a3', resolvedModel: 'claude-haiku-5-5' },
   };
   const r = run('agent-served.js', post, { CLAUDE_CONFIG_DIR: config });
   assert.equal(r.out.trim(), '');
@@ -149,20 +149,6 @@ test('SubagentStop logger reads the served model from the subagent transcript', 
   assert.equal(e.effort, 'low');
 });
 
-test('work-only hook allows writes under .goat/work and denies the rest', () => {
-  const { project } = setup();
-  const input = file => ({ cwd: project, hook_event_name: 'PreToolUse', tool_name: 'Write', agent_type: 'reviewer', tool_input: { file_path: file, content: 'x' } });
-  const ok = run('work-only.js', input(path.join(project, '.goat', 'work', 't', 'reports', 'reviewer.md')));
-  assert.equal(decision(ok), undefined, ok.out);
-  const rel = run('work-only.js', input('.goat/work/t/reports/r.md'));
-  assert.equal(decision(rel), undefined, rel.out);
-  for (const f of [path.join(project, 'src', 'app.js'), path.join(project, '.goat', 'work-evil', 'x'),
-    path.join(project, '.goat', 'work', '..', 'settings.json'), path.join(project, '.claude', 'work', 't', 'r.md')]) {
-    const r = run('work-only.js', input(f));
-    assert.equal(decision(r), 'deny', `${f} -> ${r.out}`);
-  }
-  assert.equal(decision(run('work-only.js', 'garbage')), 'deny');
-});
 
 test('Stop gate (check.sh) still blocks once on failing tests in a dirty repo', { skip: process.platform === 'win32' && 'needs bash' }, () => {
   const project = tmp();
@@ -177,220 +163,124 @@ test('Stop gate (check.sh) still blocks once on failing tests in a dirty repo', 
   const out = JSON.parse(r.stdout);
   assert.equal(out.decision, 'block');
   assert.match(out.reason, /FAIL: boom/);
+  // Without an installed goat-run next to it, check.sh runs the command directly.
   const again = spawnSync('bash', [path.join(HOOKS, 'check.sh')], { input: JSON.stringify({ cwd: project, stop_hook_active: true }), encoding: 'utf8', cwd: project });
   assert.equal(again.status, 0);
   assert.equal(again.stdout.trim(), '');
 });
 
-// ---- main-edit-gate.js: delegation is binding beyond T0 -------------------
-const gateInput = (project, tool, toolInput, extra = {}) => ({
-  session_id: 'gate1', cwd: project, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: toolInput, ...extra,
-});
-const body = n => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
+// ---- test-wrap.js: plain test commands go through goat-run -----------------
+function installedHooks() {
+  // test-wrap only rewrites when goat-run is installed at ../../goat/bin.
+  const root = tmp();
+  const claude = path.join(root, '.claude');
+  fs.mkdirSync(path.join(claude, 'hooks', 'goat'), { recursive: true });
+  fs.mkdirSync(path.join(claude, 'goat', 'bin'), { recursive: true });
+  for (const f of fs.readdirSync(HOOKS)) fs.copyFileSync(path.join(HOOKS, f), path.join(claude, 'hooks', 'goat', f));
+  for (const f of fs.readdirSync(path.join(REPO, 'bin'))) fs.copyFileSync(path.join(REPO, 'bin', f), path.join(claude, 'goat', 'bin', f));
+  fs.mkdirSync(path.join(root, '.git'));
+  return { root, claude, hook: path.join(claude, 'hooks', 'goat') };
+}
+function runAt(dir, hook, input, env = {}) {
+  const r = spawnSync(process.execPath, [path.join(dir, hook)], { input: JSON.stringify(input), env: { ...process.env, ...env }, encoding: 'utf8' });
+  let json = null;
+  try { json = r.stdout.trim() ? JSON.parse(r.stdout) : null; } catch (e) { /* not JSON */ }
+  return { code: r.status, out: r.stdout, err: r.stderr, json };
+}
+const bash = (cwd, command, extra = {}) => ({ session_id: 's1', cwd, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command, description: 'run tests', ...extra } });
 
-test('edit gate allows one small T0 edit in the main session', () => {
-  const { config, project } = setup();
-  const r = run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'src', 'a.py'), content: body(5) }), { CLAUDE_CONFIG_DIR: config });
+test('test-wrap rewrites plain test commands to goat-run and keeps the other fields', () => {
+  const { root, hook } = installedHooks();
+  for (const c of ['python -m pytest -q', 'python3 -m pytest tests/test_a.py -x', 'py -m pytest -q', 'pytest -q tests', 'node --test test/a.test.js', 'npm test', 'npm run test']) {
+    const r = runAt(hook, 'test-wrap.js', bash(root, c, { timeout: 60000 }));
+    assert.equal(r.code, 0, r.err);
+    const u = r.json.hookSpecificOutput.updatedInput;
+    assert.equal(r.json.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.equal(r.json.hookSpecificOutput.permissionDecision, undefined, 'must not grant permissions');
+    assert.match(u.command, new RegExp(`^node ".*goat/bin/goat-run\\.js" -- ${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`));
+    assert.equal(u.description, 'run tests');
+    assert.equal(u.timeout, 60000);
+  }
+  const wraps = fs.readFileSync(path.join(root, '.goat', 'routing-log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(wraps.filter(e => e.event === 'test_wrap').length, 7, 'project install logs under <project>/.goat');
+});
+
+test('test-wrap leaves other commands, pipes, quotes and goat-run itself alone', () => {
+  const { root, hook } = installedHooks();
+  for (const c of ['ls -la', 'python -m pytest -q | tail', 'python -m pytest -q && echo hi', 'pytest -k "a or b"', 'pytest > out.txt',
+    'python -m pytest; rm -rf x', 'node "x/goat-run.js" -- pytest', 'git commit -m test', 'pythonx -m pytest']) {
+    const r = runAt(hook, 'test-wrap.js', bash(root, c));
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out.trim(), '', `${c} -> ${r.out}`);
+  }
+});
+
+test('test-wrap also wraps the exact .claude/test-command, can be switched off, and fails open', () => {
+  const { root, claude, hook } = installedHooks();
+  fs.writeFileSync(path.join(claude, 'test-command'), 'PYTHONPATH=src python -m pytest -q tests\r\n');
+  const r = runAt(hook, 'test-wrap.js', bash(root, 'PYTHONPATH=src python -m pytest -q tests'));
+  assert.match(r.json.hookSpecificOutput.updatedInput.command, /goat-run\.js" -- PYTHONPATH=src python -m pytest -q tests$/);
+  const off = runAt(hook, 'test-wrap.js', bash(root, 'pytest -q'), { GOAT_TEST_WRAP: 'off' });
+  assert.equal(off.out.trim(), '');
+  const bad = spawnSync(process.execPath, [path.join(hook, 'test-wrap.js')], { input: 'nope', encoding: 'utf8' });
+  assert.equal(bad.status, 0);
+  assert.equal(bad.stdout.trim(), '');
+});
+
+test('test-wrap does nothing when goat-run is not installed next to it', () => {
+  const project = tmp();
+  const r = run('test-wrap.js', bash(project, 'pytest -q'));
   assert.equal(r.code, 0, r.err);
-  assert.equal(decision(r), undefined, r.out);
+  assert.equal(r.out.trim(), '');
 });
 
-test('edit gate denies a main-session edit past the T0 line budget', () => {
-  const { config, project } = setup();
-  const env = { CLAUDE_CONFIG_DIR: config };
-  assert.equal(decision(run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: body(15) }), env)), undefined);
-  const r = run('main-edit-gate.js', gateInput(project, 'Edit', { file_path: path.join(project, 'a.py'), old_string: 'x', new_string: body(10) }), env);
-  assert.equal(decision(r), 'deny', r.out);
-  assert.match(r.json.hookSpecificOutput.permissionDecisionReason, /implementer/);
-  assert.equal(log(config).pop().decision, 'deny');
-});
-
-test('edit gate denies a second code file in the main session', () => {
-  const { config, project } = setup();
-  const env = { CLAUDE_CONFIG_DIR: config };
-  run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: 'x' }), env);
-  const r = run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'b.py'), content: 'y' }), env);
-  assert.equal(decision(r), 'deny', r.out);
-});
-
-test('edit gate allows subagents, .claude files, docs and files outside the project', () => {
-  const { config, project } = setup();
-  const env = { CLAUDE_CONFIG_DIR: config };
-  const big = body(200);
-  const cases = [
-    gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: big }, { agent_id: 'ag1', agent_type: 'implementer' }),
-    gateInput(project, 'Write', { file_path: path.join(project, '.goat', 'work', 't', 'task.md'), content: big }),
-    gateInput(project, 'Write', { file_path: path.join(project, '.goat', 'work', 't', 'scratch.py'), content: big }),
-    gateInput(project, 'Write', { file_path: path.join(project, 'README.md'), content: big }),
-    gateInput(project, 'Write', { file_path: path.join(os.tmpdir(), 'scratch.py'), content: big }),
-  ];
-  for (const c of cases) assert.equal(decision(run('main-edit-gate.js', c, env)), undefined, JSON.stringify(c.tool_input.file_path));
-});
-
-test('edit gate denies shell writes to code files but not test runs or log redirects', () => {
-  const { config, project } = setup();
-  const env = { CLAUDE_CONFIG_DIR: config };
-  const sh = command => decision(run('main-edit-gate.js', gateInput(project, 'Bash', { command }), env));
-  assert.equal(sh("cat > src/service.py <<'EOF'\nprint(1)\nEOF"), 'deny');
-  assert.equal(sh('echo x | tee -a src/mod.ts'), 'deny');
-  assert.equal(sh('.venv/Scripts/python scripts/run_acceptance.py > out.txt 2>&1'), undefined);
-  assert.equal(sh('python -m pytest tests -q'), undefined);
-  assert.equal(sh('git diff > .goat/work/t/diff.patch'), undefined);
-});
-
-test('edit gate can be bypassed with GOAT_EDIT_GATE=off and fails open on bad input', () => {
-  const { config, project } = setup();
-  const r = run('main-edit-gate.js', gateInput(project, 'Write', { file_path: path.join(project, 'a.py'), content: body(500) }), { CLAUDE_CONFIG_DIR: config, GOAT_EDIT_GATE: 'off' });
-  assert.equal(decision(r), undefined);
-  const bad = run('main-edit-gate.js', 'not json', { CLAUDE_CONFIG_DIR: config });
-  assert.equal(bad.code, 0);
-  assert.equal(decision(bad), undefined);
-});
-
-// ---- review-gate.js (v3): review of the final diff is binding ------------
-const stopInput = (project, extra = {}) => ({ session_id: 'rg1', cwd: project, hook_event_name: 'Stop', stop_hook_active: false, ...extra });
-function logEvents(config, events, sid = 'rg1') {
-  const f = path.join(config, 'routing-log.jsonl');
-  fs.appendFileSync(f, events.map((ev, i) => {
-    const [kind, type] = ev.split(':');
-    const base = { time: new Date(Date.now() + 1000 + i).toISOString(), session_id: sid };   // session starts after the repo's first commit
-    return JSON.stringify(kind === 'stop' ? { ...base, event: 'stop', agent_type: type } : { ...base, event: 'launch', subagent_type: type, decision: 'allow' });
-  }).join('\n') + '\n');
-}
-// A launch immediately followed by its stop, for each type.
-const done = types => types.flatMap(t => [`launch:${t}`, `stop:${t}`]);
-function gitRepo() {
-  const { config, project } = setup();
-  fs.rmSync(path.join(project, '.git'), { recursive: true });
-  const g = (args, env = {}) => spawnSync('git', args, { cwd: project, encoding: 'utf8', env: { ...process.env, ...env } });
-  g(['init', '-q']); g(['config', 'user.email', 't@example.com']); g(['config', 'user.name', 't']);
-  fs.writeFileSync(path.join(project, 'app.py'), 'x = 1\n');
-  g(['add', '.']); g(['commit', '-qm', 'init']);
-  return { config, project, g };
-}
-function touch(file, secondsFromNow) {
-  const t = new Date(Date.now() + secondsFromNow * 1000);
-  fs.utimesSync(file, t, t);
-}
-function taskFolder(project, { tier = 'T2', escalation = '' } = {}) {
-  const dir = path.join(project, '.goat', 'work', 't');
-  fs.mkdirSync(path.join(dir, 'reports'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'task.md'), `# Task: t\nTier: ${tier}\n## Goal\ng\n## Escalations\n${escalation || '<step reached on the ladder>'}\n`);
-  return dir;
-}
-function codeChange(project, secondsFromNow = 0) {
-  const f = path.join(project, 'app.py');
-  fs.writeFileSync(f, 'x = 2\n');
-  touch(f, secondsFromNow);
-}
-function review(dir, verdict, secondsFromNow) {
-  const f = path.join(dir, 'reports', 'reviewer.md');
-  fs.writeFileSync(f, `# reviewer report: t\nVerdict: ${verdict}\n## Unsure or skipped\nnothing\n`);
-  touch(f, secondsFromNow);
-}
-const blocked = r => !!(r.json && r.json.decision === 'block');
-const gate = (config, project, extra) => run('review-gate.js', stopInput(project, extra), { CLAUDE_CONFIG_DIR: config });
-
-test('review gate blocks heavy work (Tier T2, no planner) that changed code with no review', () => {
-  const { config, project } = gitRepo();
-  taskFolder(project);
-  logEvents(config, done(['implementer', 'test-runner']));
-  codeChange(project);
-  const r = gate(config, project);
+// ---- session-start.js: which config did this session load? -----------------
+test('session-start logs the installed fingerprint to stderr only, never to Claude', () => {
+  const { root, claude, hook } = installedHooks();
+  fs.writeFileSync(path.join(claude, '.goat-install.json'), JSON.stringify({ goatVersion: 'slim', goatCommit: 'abc123' }));
+  const r = runAt(hook, 'session-start.js', { session_id: 's9', source: 'startup', model: 'claude-opus-5-5', cwd: root, hook_event_name: 'SessionStart' });
   assert.equal(r.code, 0, r.err);
-  assert.ok(blocked(r), r.out);
-  assert.match(r.json.reason, /no reviewer report/);
+  assert.equal(r.out, '', 'plain stdout would be added to Claude\'s context');
+  const lib = require(path.join(REPO, 'hooks', 'goat-lib.js'));
+  const fp = lib.fingerprint(lib.fileHashes(claude));
+  assert.match(r.err, new RegExp(`^GOAT slim commit abc123 mode project fingerprint ${fp} files \\d+\\n$`));
+  const [e] = fs.readFileSync(path.join(root, '.goat', 'routing-log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(e.event, 'session_start');
+  assert.equal(e.fingerprint, fp);
+  assert.equal(e.goat_commit, 'abc123');
+  assert.equal(e.model, 'claude-opus-5-5');
+  // One changed file changes the fingerprint.
+  fs.appendFileSync(path.join(claude, 'hooks', 'goat', 'check.sh'), '\n# edited\n');
+  const r2 = runAt(hook, 'session-start.js', { session_id: 's9', cwd: root });
+  assert.doesNotMatch(r2.err, new RegExp(fp));
 });
 
-test('review gate allows a PASS review newer than the last code change', () => {
-  const { config, project } = gitRepo();
-  const dir = taskFolder(project);
-  logEvents(config, done(['implementer', 'test-runner', 'reviewer']));
-  codeChange(project, -10);
-  review(dir, 'PASS', -5);
-  assert.equal(blocked(gate(config, project)), false);
+test('fingerprint ignores the install manifest, settings.local.json and backups but not other files', () => {
+  const lib = require(path.join(REPO, 'hooks', 'goat-lib.js'));
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'a.txt'), 'a');
+  const base = lib.fingerprint(lib.fileHashes(d));
+  fs.writeFileSync(path.join(d, '.goat-install.json'), '{}');
+  fs.writeFileSync(path.join(d, 'settings.local.json'), '{}');
+  fs.mkdirSync(path.join(d, 'backup-goat-20260101-000000'));
+  fs.writeFileSync(path.join(d, 'backup-goat-20260101-000000', 'x'), 'x');
+  assert.equal(lib.fingerprint(lib.fileHashes(d)), base);
+  fs.mkdirSync(path.join(d, 'agents'));
+  fs.writeFileSync(path.join(d, 'agents', 'planner.md'), 'old');
+  assert.notEqual(lib.fingerprint(lib.fileHashes(d)), base, 'a leftover v3 agent must change the fingerprint');
 });
 
-test('review gate blocks when code changed after the review, whatever the launch order', () => {
-  const { config, project } = gitRepo();
-  const dir = taskFolder(project);
-  logEvents(config, done(['implementer', 'reviewer']));    // launch order alone would pass in v2
-  review(dir, 'PASS', -10);
-  codeChange(project, -5);
-  const r = gate(config, project);
-  assert.ok(blocked(r), r.out);
-  assert.match(r.json.reason, /older than the last code change/);
-});
-
-test('review gate counts a committed change after the review', () => {
-  const { config, project, g } = gitRepo();
-  const dir = taskFolder(project);
-  logEvents(config, done(['implementer', 'reviewer']));
-  review(dir, 'PASS', -3600);
-  codeChange(project, -3600);                                // file time says "before the review"...
-  const later = new Date(Date.now() + 5000).toISOString();
-  g(['commit', '-qam', 'change'], { GIT_COMMITTER_DATE: later, GIT_AUTHOR_DATE: later });   // ...but it was committed after it
-  assert.ok(blocked(gate(config, project)));
-});
-
-test('review gate: a FAIL review blocks unless task.md has an Escalations entry', () => {
-  const { config, project } = gitRepo();
-  const dir = taskFolder(project);
-  logEvents(config, done(['implementer', 'reviewer']));
-  codeChange(project, -10);
-  review(dir, 'FAIL', -5);
-  const r = gate(config, project);
-  assert.ok(blocked(r), r.out);
-  assert.match(r.json.reason, /FAIL/);
-  taskFolder(project, { escalation: '- step 4: two review loops failed; asked the user' });
-  assert.equal(blocked(gate(config, project)), false);
-});
-
-test('review gate waits, uncounted, while a GOAT agent is still running (round 2 bug)', () => {
-  const { config, project } = gitRepo();
-  taskFolder(project);
-  logEvents(config, ['launch:planner', 'stop:planner', 'launch:implementer']);   // implementer in the background
-  codeChange(project);
-  for (let i = 0; i < 5; i++) assert.equal(blocked(gate(config, project)), false);
-  const waits = log(config).filter(e => e.event === 'review-gate');
-  assert.ok(waits.every(e => e.decision === 'wait'), JSON.stringify(waits));
-  logEvents(config, ['stop:implementer']);
-  assert.ok(blocked(gate(config, project)), 'blocks once the implementer has finished');
-});
-
-test('review gate ignores T1 work, sessions with no implementer and other sessions', () => {
-  const { config, project } = gitRepo();
-  taskFolder(project, { tier: 'T1' });
-  logEvents(config, done(['implementer', 'test-runner']));
-  logEvents(config, done(['planner', 'implementer']), 'other');
-  codeChange(project);
-  assert.equal(blocked(gate(config, project)), false);
-  assert.equal(blocked(gate(config, project, { session_id: 'none' })), false);
-  const { config: c2, project: p2 } = gitRepo();
-  taskFolder(p2);
-  logEvents(c2, done(['test-runner']));
-  codeChange(p2);
-  assert.equal(blocked(gate(c2, p2)), false);
-});
-
-test('review gate: the planner alone also marks work as heavy', () => {
-  const { config, project } = gitRepo();
-  logEvents(config, done(['planner', 'implementer']));
-  codeChange(project);
-  assert.ok(blocked(gate(config, project)));
-});
-
-test('review gate gives up after 3 blocks per change, resets on a newer change, bypass and fail-open', () => {
-  const { config, project } = gitRepo();
-  taskFolder(project);
-  logEvents(config, done(['implementer']));
-  codeChange(project, -20);
-  for (let i = 0; i < 3; i++) assert.ok(blocked(gate(config, project)), `block ${i + 1}`);
-  assert.equal(blocked(gate(config, project)), false);
-  codeChange(project, -5);                                   // a newer change resets the count
-  assert.ok(blocked(gate(config, project)));
-  assert.equal(blocked(run('review-gate.js', stopInput(project), { CLAUDE_CONFIG_DIR: config, GOAT_REVIEW_GATE: 'off' })), false);
-  const bad = run('review-gate.js', 'not json', { CLAUDE_CONFIG_DIR: config });
-  assert.equal(bad.code, 0);
-  assert.equal(blocked(bad), false);
+test('Stop gate runs tests through goat-run when installed, keeping the log path', { skip: process.platform === 'win32' && 'needs bash' }, () => {
+  const { root, claude, hook } = installedHooks();
+  fs.rmSync(path.join(root, '.git'), { recursive: true });
+  if (spawnSync('git', ['init', '-q'], { cwd: root }).status !== 0) return;
+  fs.writeFileSync(path.join(claude, 'test-command'), 'echo "FAIL: boom"; exit 1');
+  fs.writeFileSync(path.join(root, 'x.txt'), 'dirty');
+  const r = spawnSync('bash', [path.join(hook, 'check.sh')], { input: JSON.stringify({ cwd: root, stop_hook_active: false }), encoding: 'utf8', cwd: root });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /FAIL: boom/);
+  assert.match(out.reason, /\[goat-run\] FAIL: exit code 1/);
+  assert.match(out.reason, /full log: \.goat\/logs\/test-1\.log/);
 });

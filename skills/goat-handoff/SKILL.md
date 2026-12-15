@@ -1,55 +1,31 @@
 ---
 name: goat-handoff
-description: GOAT handoff protocol. Use when starting a T1+ task or R3 research, delegating to a GOAT agent, or writing a report. Task folder layout, report format, test-result rules.
+description: Write HANDOFF.md before /clear or a task switch, or read it to resume. Use when context is long (about 100k tokens), when switching tasks, or when a session starts and HANDOFF.md exists.
 ---
-# GOAT handoff protocol
+# GOAT handoff (slim)
 
-Full context lives in files. A file costs tokens only when someone reads it, so detail goes on disk and the chat carries pointers.
+One file, `HANDOFF.md` at the project root, carries a task across `/clear`. `/clear` costs nothing; dragging a long context along costs on every turn.
 
-## Task folder
-`node "{{GOAT_BIN_DIR}}/goat-task.js" new <slug> --goal "..." --tier T2` creates the folder below. For T2, then run `goat-task size <slug>` (add `--spec <file>`, `--files N`): it applies the v3 planner rule and writes `Planner: yes|no` into task.md.
+## Write it (then the user runs /clear)
+Replace the whole file each time; it is a snapshot, not a diary.
 ```
-.goat/work/<slug>/
-  task.md        shared brief, read first by every agent, cap ~1,500 words
-  reports/       one full report per agent run: implementer.md, reviewer.md, researcher-2.md ...
-  logs/          test-<n>.log + test-<n>.json (from goat-task test), diff-<n>.patch (goat-task diff)
+# Handoff: <task>
+## Goal
+<one or two lines: what done looks like>
+## Where things stand
+<what works now, and the last test result: exit code, counts line, log path>
+## Files
+- <path>: <why it matters>
+## What changed
+- <edit since the last handoff>
+## What failed and why (DO NOT REPEAT)
+- <attempt>: <why it failed>. [checked: <the test output line(s) that prove it, verbatim, with the log path>] or [guess]
+## Test command
+<the exact command, e.g. python -m pytest -q>
+## Next step
+<one concrete action>
 ```
-It also adds `.goat/work/` to `.git/info/exclude`, so nothing here is committed.
-The main session fills Goal, Acceptance criteria, Constraints and Do not touch before the first delegation, and passes the folder path in every delegation prompt.
+Rules: mark every failure reason `checked` (with the verbatim test output that proves it) or `guess`. Never write that tests pass without an exit-code-0 run you saw. Paths, not file contents.
 
-## task.md rules
-- Rewrite, don't log: each agent replaces its own section; no running diary.
-- Paths, not contents: logs, diffs and reports stay in their files; task.md points to them.
-- "Files read" lists path:start-end so the next agent reads those ranges instead of re-exploring.
-- Over ~1,500 words: condense old sections, move detail into reports/. `goat-task check <slug>` enforces the cap and the required sections.
-- Read only the sections you need. The test runner reads only Goal and the test command.
-
-## Full report (every agent except Explore and researcher-quick)
-Write `reports/<agent>[-<n>].md`:
-```
-# <agent> report: <slug>
-Status: DONE | PARTIAL | BLOCKED | PASS | FAIL | NOT RUN
-## What I did
-## Output            (diff path, plan, notes, verdict: whatever your role produces, in full)
-## Reasoning         (why, for anything non-obvious)
-## Evidence          (commands run, exit codes, log paths, file:line)
-## Unsure or skipped (required: assumptions, unchecked edge cases, skipped steps; "nothing" only if true)
-```
-
-## Short summary (what you return to the main session)
-```
-STATUS: <status>
-REPORT: .goat/work/<slug>/reports/<file>.md
-SUMMARY: <at most 10 lines>
-UNSURE: <count> - <first item, or "none">
-```
-The UNSURE line is mandatory, so a short summary can never hide that something was skipped.
-
-## Test results
-- Only `goat-task test` produces a test result. The exit code decides PASS or FAIL; prose never does.
-- Failure lines are copied verbatim with line numbers; the full log path always travels with them.
-- Whoever diagnoses reads the full log, not the summary. Exit 127 or no command is NOT RUN, never PASS.
-
-## Readers
-- Reviewer and security-reviewer read task.md, every report in full (including Unsure or skipped), the latest diff patch and the latest test JSON. Never a summary alone.
-- On a retry, the caller passes the paths of the failing log and the report that triggered the retry; read them in full.
+## Resume from it
+Read HANDOFF.md first. Run the test command before changing anything, and compare the result with "Where things stand". Treat `guess` entries as unproven. Do not retry anything under DO NOT REPEAT unless the reason is a `guess` you can now disprove.

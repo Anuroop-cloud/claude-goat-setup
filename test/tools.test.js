@@ -1,4 +1,5 @@
-// Tests for bin/goat-task.js (handoff folder + test runner) and
+// Tests for bin/goat-run.js (test output that keeps every failure),
+// bin/goat-review-pack.js (the one file the reviewer reads) and
 // bin/goat-usage.js (served-model and token report) on sample data.
 'use strict';
 const { test, after } = require('node:test');
@@ -9,7 +10,8 @@ const os = require('os');
 const path = require('path');
 
 const REPO = path.resolve(__dirname, '..');
-const TASK = path.join(REPO, 'bin', 'goat-task.js');
+const RUN = path.join(REPO, 'bin', 'goat-run.js');
+const PACK = path.join(REPO, 'bin', 'goat-review-pack.js');
 const USAGE = path.join(REPO, 'bin', 'goat-usage.js');
 const dirs = [];
 after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
@@ -20,99 +22,109 @@ function project() {
   git('init', '-q');
   git('config', 'user.email', 't@example.com');
   git('config', 'user.name', 't');
+  git('config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(d, 'a.txt'), 'one\n');
   git('add', '.');
   git('commit', '-qm', 'init');
   return d;
 }
-const task = (cwd, ...a) => {
-  const r = spawnSync(process.execPath, [TASK, ...a], { cwd, encoding: 'utf8' });
+const node = (script, cwd, ...a) => {
+  const r = spawnSync(process.execPath, [script, ...a], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
+// A fake pytest run: passing progress lines, then one failure with its traceback.
+const FAKE = 'f.js';
+const fakeTest = (dir, { passLines = 3, failLines = 4, exit = 1 } = {}) => {
+  const out = [];
+  for (let i = 0; i < passLines; i++) out.push('tests/test_a.py ' + '.'.repeat(20) + ` [${i}%]`);
+  out.push('tests/test_b.py ..F. [99%]');
+  out.push('=================================== FAILURES ===================================');
+  for (let i = 0; i < failLines; i++) out.push(`E   failure detail line ${i}`);
+  out.push(exit ? '1 failed, 63 passed in 0.12s' : '64 passed in 0.10s');
+  fs.writeFileSync(path.join(dir, FAKE), `process.stdout.write(${JSON.stringify(out.join('\n') + '\n')}); process.exit(${exit});`);
+  return `node ${FAKE}`;
+};
 
-test('goat-task new creates the task folder from the template and hides it from git', () => {
-  const p = project();
-  const r = task(p, 'new', 'fix-login', '--goal', 'Users can log in again');
-  assert.equal(r.code, 0, r.err);
-  const t = fs.readFileSync(path.join(p, '.goat', 'work', 'fix-login', 'task.md'), 'utf8');
-  assert.match(t, /Users can log in again/);
-  assert.match(t, /## Acceptance criteria/);
-  assert.ok(!t.includes('{{'));
-  assert.ok(fs.existsSync(path.join(p, '.goat', 'work', 'fix-login', 'reports')));
-  assert.match(fs.readFileSync(path.join(p, '.git', 'info', 'exclude'), 'utf8'), /\.goat\/work\//);
-  assert.match(task(p, 'new', 'fix-login').out, /reusing/);
+test('goat-run keeps every failure line, drops only passing noise, saves the full log and passes the exit code', () => {
+  const d = project();
+  const cmd = fakeTest(d, { passLines: 50 });
+  const r = node(RUN, d, '--', cmd);
+  assert.equal(r.code, 1);
+  const lines = r.out.split('\n');
+  assert.equal(lines[0], `[goat-run] FAIL: exit code 1; command: ${cmd}`);
+  assert.equal(lines[1], '[goat-run] counts: 1 failed, 63 passed in 0.12s');
+  assert.match(lines[2], /^\[goat-run\] full log: \.goat\/logs\/test-1\.log \(57 lines\); cut 50 passing-test lines; nothing else was cut$/);
+  for (let i = 0; i < 4; i++) assert.ok(lines.includes(`E   failure detail line ${i}`));
+  assert.ok(lines.includes('tests/test_b.py ..F. [99%]'), 'a progress line with a failure is kept');
+  assert.ok(!r.out.includes('tests/test_a.py ....'), 'pure passing lines are dropped');
+  const log = fs.readFileSync(path.join(d, '.goat', 'logs', 'test-1.log'), 'utf8');
+  assert.equal(log.split('\n').filter(l => l.startsWith('tests/test_a.py')).length, 50, 'the log keeps everything');
+  const sum = JSON.parse(fs.readFileSync(path.join(d, '.goat', 'logs', 'test-1.json'), 'utf8'));
+  assert.equal(sum.exit_code, 1);
+  assert.equal(sum.status, 'FAIL');
+  assert.equal(sum.noise_lines_cut, 50);
+  const second = node(RUN, d, '--', cmd);
+  assert.match(second.out, /test-2\.log/);
 });
 
-test('goat-task rejects slugs with path parts', () => {
-  const p = project();
-  for (const bad of ['../x', 'a/b', 'UP', '']) assert.notEqual(task(p, 'new', bad).code, 0, bad);
+test('goat-run says plainly when long output is cut, and --full prints everything', () => {
+  const d = project();
+  const cmd = fakeTest(d, { failLines: 2000 });
+  const r = node(RUN, d, '--max-lines', '300', '--', cmd);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /lines of long output, so some failure text may be missing below: read the full log/);
+  assert.match(r.out, /\[goat-run\] \.\.\. \d+ lines cut here because the output is long; read \.goat\/logs\/test-1\.log for them \.\.\./);
+  assert.ok(r.out.includes('E   failure detail line 1999'), 'the end of the output is kept');
+  const full = node(RUN, d, '--full', '--', cmd);
+  for (let i = 0; i < 2000; i += 199) assert.ok(full.out.includes(`E   failure detail line ${i}\n`), `line ${i}`);
+  assert.match(full.out, /showing all of it/);
 });
 
-test('goat-task test records exit code, verbatim failure lines and the full log', () => {
-  const p = project();
-  task(p, 'new', 't1');
-  const cmd = 'echo "ok 1 - adds"; echo "not ok 2 - divides by zero"; echo "AssertionError: expected 1"; exit 3';
-  const r = task(p, 'test', 't1', '--', cmd);
-  assert.equal(r.code, 3, 'goat-task must exit with the test command\'s own code');
-  const out = JSON.parse(r.out);
-  assert.equal(out.status, 'FAIL');
-  assert.equal(out.exit_code, 3);
-  assert.ok(out.failure_lines.some(l => l === '2: not ok 2 - divides by zero'), out.failure_lines.join('\n'));
-  assert.ok(out.failure_lines.some(l => l.includes('AssertionError: expected 1')));
-  const log = fs.readFileSync(path.join(p, out.log), 'utf8');
-  assert.match(log, /ok 1 - adds/);
-  assert.ok(fs.existsSync(path.join(p, '.goat', 'work', 't1', 'logs', 'test-1.json')));
-});
-
-test('goat-task test: PASS on exit 0, NOT RUN on a missing command, reads .claude/test-command', () => {
-  const p = project();
-  task(p, 'new', 't2');
-  fs.mkdirSync(path.join(p, '.claude'), { recursive: true });       // v3: task folders no longer create .claude/
-  fs.writeFileSync(path.join(p, '.claude', 'test-command'), 'echo all good');
-  const pass = task(p, 'test', 't2');
+test('goat-run: PASS on exit 0, NOT RUN on a missing command or none at all, reads .claude/test-command', () => {
+  const d = project();
+  const pass = node(RUN, d, '--', fakeTest(d, { exit: 0 }));
   assert.equal(pass.code, 0);
-  assert.equal(JSON.parse(pass.out).status, 'PASS');
-  assert.equal(JSON.parse(pass.out).command, 'echo all good');
-  if (process.platform !== 'win32') {
-    const missing = task(p, 'test', 't2', '--', 'definitely-not-a-command-xyz');
-    assert.equal(JSON.parse(missing.out).status, 'NOT RUN');
-  }
+  assert.match(pass.out, /^\[goat-run\] PASS: exit code 0/);
+  const missing = node(RUN, d, '--', 'no-such-command-goat-xyz');
+  assert.equal(missing.code, 127);
+  assert.match(missing.out, /^\[goat-run\] NOT RUN: exit code 127/);
+  const none = node(RUN, d);
+  assert.equal(none.code, 2);
+  assert.match(none.out, /NOT RUN: no test command/);
+  fs.mkdirSync(path.join(d, '.claude'));
+  fs.writeFileSync(path.join(d, '.claude', 'test-command'), fakeTest(d, { exit: 0 }) + '\r\n');
+  const tc = node(RUN, d);
+  assert.equal(tc.code, 0, tc.out);
+  assert.match(tc.out, /command: node f\.js$/m);
 });
 
-test('goat-task check flags missing sections, placeholders and report gaps', () => {
-  const p = project();
-  task(p, 'new', 't3');
-  const bad = task(p, 'check', 't3');
-  assert.equal(bad.code, 1);
-  assert.ok(JSON.parse(bad.out).problems.some(x => /goal/i.test(x)), bad.out);
-
-  const tf = path.join(p, '.goat', 'work', 't3', 'task.md');
-  fs.writeFileSync(tf, fs.readFileSync(tf, 'utf8').replace(/## Goal\n[\s\S]*?\n## /, '## Goal\nShip it.\n\n## '));
-  fs.writeFileSync(path.join(p, '.goat', 'work', 't3', 'reports', 'implementer.md'), '# implementer\nStatus: DONE\n## What I did\nx\n');
-  const r = task(p, 'check', 't3');
-  const out = JSON.parse(r.out);
-  assert.ok(out.problems.some(x => /Unsure or skipped/.test(x)), r.out);
-  fs.appendFileSync(path.join(p, '.goat', 'work', 't3', 'reports', 'implementer.md'), '## Unsure or skipped\nnothing\n');
-  const ok = task(p, 'check', 't3');
-  assert.equal(ok.code, 0, ok.out);
-});
-
-test('goat-task diff saves the full patch including untracked files, excluding the work folder', () => {
-  const p = project();
-  task(p, 'new', 't4');
-  fs.writeFileSync(path.join(p, 'a.txt'), 'two\n');
-  fs.writeFileSync(path.join(p, 'new.txt'), 'brand new\n');
-  const r = task(p, 'diff', 't4');
+test('goat-review-pack holds the spec, the whole diff with new files, and the verbatim test run', () => {
+  const d = project();
+  fs.writeFileSync(path.join(d, 'SPEC.md'), '# Spec\nRule one: never ```break``` fences.\n');
+  fs.writeFileSync(path.join(d, 'a.txt'), 'one\ntwo\n');
+  fs.mkdirSync(path.join(d, 'src'));
+  fs.writeFileSync(path.join(d, 'src', 'new.py'), 'print("new")\n');
+  fs.mkdirSync(path.join(d, '.goat', 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(d, '.goat', 'logs', 'old.log'), 'must not be in the diff\n');
+  fs.mkdirSync(path.join(d, '.claude'));
+  fs.writeFileSync(path.join(d, '.claude', 'x.md'), 'must not be in the diff\n');
+  const cmd = fakeTest(d);
+  const r = node(PACK, d, '--spec', 'SPEC.md', '--', cmd);
   assert.equal(r.code, 0, r.err);
-  const out = JSON.parse(r.out);
-  const patch = fs.readFileSync(path.join(p, out.patch), 'utf8');
-  assert.match(patch, /-one/);
-  assert.match(patch, /\+brand new/);
-  assert.ok(!patch.includes('.goat/work'));
+  assert.equal(r.out.trim(), '.goat/review/pack-1.md');
+  const pack = fs.readFileSync(path.join(d, '.goat', 'review', 'pack-1.md'), 'utf8');
+  assert.ok(pack.includes('Rule one: never ```break``` fences.'));
+  assert.ok(pack.includes('````'), 'the fence is longer than any backtick run inside');
+  assert.match(pack, /\+two/);
+  assert.match(pack, /\+print\("new"\)/);
+  assert.match(pack, /Untracked files included: .*src\/new\.py/);
+  assert.ok(!pack.includes('must not be in the diff'));
+  assert.match(pack, /## Test run, verbatim \(exit code 1\)/);
+  for (let i = 0; i < 4; i++) assert.ok(pack.includes(`E   failure detail line ${i}`));
+  assert.ok(pack.includes('tests/test_a.py ....'), 'the review pack shows the full, unfiltered run');
+  assert.equal(node(PACK, d).code, 2, 'no spec is a usage error');
 });
 
-// Transcript lines shaped like Claude Code's: one line per content block, the
-// same usage repeated on each, so usage must be counted once per message id.
 function line(id, model, usage, extra = {}) {
   return JSON.stringify({ type: 'assistant', timestamp: '2026-12-13T08:00:00Z', message: { id, model, usage }, ...extra });
 }
@@ -157,29 +169,4 @@ test('goat-usage with an empty config dir reports nothing and exits 0', () => {
   const r = spawnSync(process.execPath, [USAGE, '--dir', tmp(), '--json'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(r.stdout).mismatches, 0);
-});
-
-test('goat-task new --tier writes the tier; size applies the v3 planner rule', () => {
-  const p = project();
-  assert.equal(task(p, 'new', 'small', '--goal', 'Fix the date parser', '--tier', 't2').code, 0);
-  const tf = path.join(p, '.goat', 'work', 'small', 'task.md');
-  assert.match(fs.readFileSync(tf, 'utf8'), /^Tier: T2$/m);
-  let r = task(p, 'size', 'small');
-  assert.equal(r.code, 0, r.err);
-  assert.equal(JSON.parse(r.out).planner, false);
-  assert.match(fs.readFileSync(tf, 'utf8'), /^Planner: no \(small: /m);
-  r = task(p, 'size', 'small', '--files', '7');
-  assert.equal(JSON.parse(r.out).planner, true);
-  assert.match(fs.readFileSync(tf, 'utf8'), /^Planner: yes \(about 7 files touched/m);
-  assert.equal((fs.readFileSync(tf, 'utf8').match(/^Planner:/gm) || []).length, 1, 'size replaces the line, never adds a second');
-  const spec = path.join(p, 'SPEC.md');
-  fs.writeFileSync(spec, Array.from({ length: 1300 }, () => 'word').join(' '));
-  r = task(p, 'size', 'small', '--spec', spec);
-  assert.ok(JSON.parse(r.out).reasons.some(x => /1300 words/.test(x)), r.out);
-  const crit = path.join(p, 'CRIT.md');
-  fs.writeFileSync(crit, Array.from({ length: 12 }, (_, i) => `- [ ] rule ${i}`).join('\n'));
-  assert.equal(JSON.parse(task(p, 'size', 'small', '--spec', crit).out).planner, true);
-  task(p, 'new', 'crit', '--tier', 'T3');
-  assert.equal(JSON.parse(task(p, 'size', 'crit').out).planner, true);
-  assert.equal(task(p, 'size', 'missing').code, 2);
 });
