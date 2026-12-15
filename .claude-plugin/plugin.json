@@ -1,0 +1,10 @@
+{
+  "name": "wolf",
+  "version": "1.0.0",
+  "description": "/wolf: build a task with Haiku helpers (search, tests) and one binding Opus review of the final diff. User-typed only; nothing runs unless you type /wolf.",
+  "author": { "name": "Anuroop-cloud", "url": "https://github.com/Anuroop-cloud" },
+  "homepage": "https://github.com/Anuroop-cloud/claude-goat-setup",
+  "repository": "https://github.com/Anuroop-cloud/claude-goat-setup",
+  "license": "MIT",
+  "keywords": ["wolf", "subagents", "haiku", "opus", "review", "testing"]
+}

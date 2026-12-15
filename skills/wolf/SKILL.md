@@ -16,6 +16,8 @@ Helper agents (each has its model set in its own file; do not pass a `model` arg
 - `wolf-reviewer`: Opus. Reviews the final diff.
 - `wolf-fixer`: Opus. Used only after two failed test runs.
 
+If /wolf was installed as a plugin, the same agents are named with a prefix (`wolf:wolf-scout`, `wolf:wolf-tests`, `wolf:wolf-reviewer`, `wolf:wolf-fixer`). Pass the name exactly as it appears in the agent list; everywhere below, `wolf-scout` etc. means that agent.
+
 Use no other subagent type: no general-purpose, no Plan, no Explore, no forks.
 
 Scripts live in `${CLAUDE_SKILL_DIR}/bin/`. Call that folder BIN below.
